@@ -46,7 +46,7 @@ export const GUARD_SPECIFIER = 'qq-agent-presets/qq-tool-restrict.mjs';
 export const GUARD_SPECIFIER_GUEST = 'qq-agent-presets/qq-tool-restrict-guest.mjs';
 
 /** 源里允许出现的相对行名 → 新机制下的等价引用。其它相对名一律报错（避免静默装不上）。 */
-const RELATIVE_ROW_REWRITES = new Map([
+export const RELATIVE_ROW_REWRITES = new Map([
   ['./qq-tool-restrict.mjs', GUARD_SPECIFIER],
   ['./qq-tool-restrict-guest.mjs', GUARD_SPECIFIER_GUEST],
 ]);
