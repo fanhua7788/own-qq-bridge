@@ -172,6 +172,26 @@
   config: {}
 
 # ── 上下文管理（保留，避免长聊爆上下文） ────────────────────────────────────
+#
+# ⚠️ 2026-11-06 把 compaction-basic 从「全默认」改成显式配置。
+#
+# 为什么：默认 thresholdRatio=0.8、headroom=65536，按窗口 W=1,048,576 算，
+#   触发点 = floor(min(W×0.8, W−O−headroom)) ≈ 838,860 token。
+#   而实测她的会话在 **约 51 万** 就开始被 provider 判 400（INVALID_REQUEST），
+#   上下文一路涨到那里之前，压缩**从来没来得及触发**——
+#   于是只能靠人工清空上下文，而每次清空都会丢记忆（这才是真正的代价）。
+#
+# 改成按「实际会出问题的位置」提前压缩：
+#   thresholdRatio 0.8 → 0.42  ⇒ 触发点 ≈ 44 万（离 51 万的故障点留了缓冲）
+#   retainRatio    0.16 → 0.25 ⇒ 压缩后保留最近约 26 万（约 60~70 轮，够她记得刚聊了什么）
+#   maxTokens 显式 32768      ⇒ 摘要输出上限，避免摘要本身吃掉太多预算
+#
+# 这是**保守值**：如果以后实测发现 44 万仍然会 400，就继续下调 thresholdRatio。
+# 反过来如果确认 51 万只是偶发，可以回调。
+#
+# 注意：agent.cordis.yml 是源，改完必须跑
+#   node scripts/build-agent-preset-patches.mjs
+# 再跑 setup-dsh.mjs 同步到 ~/.dsh/plugins/，否则 DSH 读的还是旧 patch。
 
 - id: compaction
   name: cordis:group
@@ -182,6 +202,15 @@
   config:
     - id: compaction-basic
       name: '@deepseek-ai/dsh-compaction-basic'
+      config:
+        # 窗口占比触发阈值：1,048,576 × 0.42 ≈ 440,402 token 时开始压缩
+        thresholdRatio: 0.42
+        # 压缩后原样保留的最近对话占 (W − O) 的比例 → 约 26 万 token
+        retainRatio: 0.25
+        # 摘要输出上限（含推理 token），避免摘要本身过大
+        maxTokens: 32768
+        # 允许自动压缩 + 溢出恢复
+        auto: true
 
     - id: command-compact
       name: '@deepseek-ai/dsh-command-compact'
