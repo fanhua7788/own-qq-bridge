@@ -17,6 +17,8 @@ import { GEN1_ROLE_LINE_RE, parseRoleSections, roleCharStats, roleSectionReport,
 import { fileURLToPath } from 'node:url';
 import { SnowLumaWebSocketClient, text } from '@snowluma/sdk';
 import { NodeApiClient, unwrap, createTurnCollector, discoverDshLaunchToken } from './dsh-client.js';
+// DSH 端口自动发现（DSH 桌面版 --port 0，每次重启端口都变；运行时自愈用）
+import { discoverDshBaseUrl } from './dsh-port-discovery.js';
 import { mdToPlain, splitForQQ, truncateText, truncateTextTail } from './md-to-plain.js';
 import { SENSITIVE_RE } from './sensitive.js';
 import { looksLikeUnfinished } from './v2-wait.js';
@@ -2670,7 +2672,13 @@ async function main() {
   }
 
   // DSH 侧
-  const api = new NodeApiClient(cfg.dsh.baseUrl, undefined, {
+  //
+  // ⚠️ `api` 从 const 改成 let（2026-11-07）：DSH 桌面版用 `--port 0` 启动，每次重启
+  // 端口都变；旧实现把 baseUrl 钉死在创建时，端口一变 checkDsh() 就永远探测失败，
+  // dshReady 永远 false，她等于哑了，只能人工重启桥接。
+  // 现在 checkDsh() 探测失败会自动重新发现端口并重建 api（见 makeDshApi / rediscoverDshBase）。
+  let dshBaseUrl = cfg.dsh.baseUrl;
+  const makeDshApi = (baseUrl) => new NodeApiClient(baseUrl, undefined, {
     token: cfg.dsh.authToken,
     // true=用户在 config.json 里显式填的；false=从日志猜的。猜来的不优先于离线铸造。
     tokenExplicit: cfg.dsh.authTokenExplicit === true,
@@ -2679,6 +2687,7 @@ async function main() {
     // 默认只允许把 launch token 交给回环地址；远程 DSH 需要显式 opt-in（见 dsh-client.ensureAuth）。
     allowRemote: cfg.dsh.allowRemote === true
   });
+  let api = makeDshApi(dshBaseUrl);
   // DSH 的模型目录 RPC：0.1.5 是 `session/modelCatalog`。**不能走基类门面**
   // `api.sessions.modelCatalog` —— 桥接钉住的 `@deepseek-ai/dsh-host-apiproxy@0.1.1-rc.2`
   // 的 sessions 门面里根本没有这个方法（只有 `models` → 已下线的 `session/models`），
@@ -3205,12 +3214,54 @@ async function main() {
       }
     }
   };
+  // 重新发现 DSH 端口并重建客户端。只在探测失败时调用，且带冷却，避免 DSH 真关机时
+  // 每 5 秒扫一次全表（netstat + 多个 HTTP 试探，很重）。
+  let lastRediscoverAt = 0;
+  const REDISCOVER_COOLDOWN_MS = 30 * 1000;
+  const rediscoverDshBase = async () => {
+    const now = Date.now();
+    if (now - lastRediscoverAt < REDISCOVER_COOLDOWN_MS) return false;
+    lastRediscoverAt = now;
+    try {
+      // 把当前（已失效的）端口作为 hint 排在最前面：DSH 若只是重启但端口没变，
+      // 这一次试探就能命中，不必扫全表。
+      const found = await discoverDshBaseUrl({ hintPorts: [dshBaseUrl] });
+      if (!found || found.baseUrl === dshBaseUrl) return false;
+      dshBaseUrl = found.baseUrl;
+      api = makeDshApi(dshBaseUrl);
+      log(`🔄 DSH 端口变了，已自动重新发现：${found.baseUrl}`);
+      // 尽量把新端口写回 config.json，让下次启动不必再猜（写失败不影响运行）。
+      try {
+        const cfgPath = path.join(ROOT, 'config.json');
+        const raw = readJsonSafe(cfgPath, null);
+        if (raw && typeof raw === 'object' && raw.dsh && typeof raw.dsh === 'object') {
+          raw.dsh.baseUrl = dshBaseUrl;
+          atomicWriteJson(cfgPath, raw);
+          log(`   config.json 的 dsh.baseUrl 已更新为 ${dshBaseUrl}`);
+        }
+      } catch (error) {
+        log(`   写回 config.json 失败（不影响运行）：${error?.message ?? error}`);
+      }
+      return true;
+    } catch (error) {
+      log(`⚠️ 重新发现 DSH 端口失败：${error?.message ?? error}`);
+      return false;
+    }
+  };
   const checkDsh = async () => {
     let ok = false;
     try {
       await api.settings.describe({});
       ok = true;
     } catch {}
+    // 探测失败时先试一次「端口是否变了」：DSH 桌面版每次重启都换端口，
+    // 不这么做的话 dshReady 会永远 false，她等于哑了（2026-11-06 实测：
+    // DSH 从 14595 换到 12704，桥接侧只报 transport failed，必须人工重启桥接）。
+    if (!ok) {
+      if (await rediscoverDshBase()) {
+        try { await api.settings.describe({}); ok = true; } catch {}
+      }
+    }
     if (ok) {
       await refreshMode();
       // DSH 起来后拉一次 preset 清单；DSH 重启（dshReady 由 false 变 true）时再拉一次。

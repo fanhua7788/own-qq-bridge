@@ -64,6 +64,9 @@ const tests = [
   // 每周课表核对（2026-11-04）：他的课表按周次变化（按周次起止变化），
   // 而她的记忆是静态快照 —— 每周一提醒她核对这周哪些课停开/新开，并把记忆更新掉。
   'test-weekly-schedule.mjs',
+  // DSH 端口自动发现（2026-11-07）：DSH 桌面版 --port 0，每次重启端口都变，
+  // 旧实现把 baseUrl 钉死在创建时 → checkDsh 永远失败 → dshReady 永远 false。
+  'test-dsh-port-discovery.mjs',
   // 体检修复回归：无令牌智能体调用面、send-burst 失败回滚、唤醒限频重试、
   // 定时器类暂存唤醒补发、collector 生命周期、ownerQQ 覆盖语义、预设名校验、
   // wake triggers 白名单、memory-update 边界、wait 租约归一化、md/黑话/表情/账本；

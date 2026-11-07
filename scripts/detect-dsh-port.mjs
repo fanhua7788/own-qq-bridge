@@ -13,9 +13,10 @@
 // 退出码：0 = 找到；1 = 没找到（DSH 没启动或鉴权密钥不可用）。
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { NodeApiClient } from '../src/dsh-client.js';
+// 探测实现统一放在 src/dsh-port-discovery.js，桥接运行时自愈也用同一份
+// （2026-11-07 抽出：之前这里和 bridge.js 各写一份，容易漂移）。
+import { firstDshPort, localListeningPorts as scanListeningPorts } from '../src/dsh-port-discovery.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG = path.resolve(__dirname, '..', 'config.json');
@@ -29,42 +30,7 @@ function localListeningPorts() {
   if (manualPorts) {
     return [...new Set(manualPorts.split(',').map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n > 0 && n < 65536))];
   }
-  const r = spawnSync('netstat', ['-ano'], { encoding: 'utf8', windowsHide: true });
-  if (r.status !== 0 || !r.stdout) return [];
-  const ports = new Set();
-  for (const line of r.stdout.split(/\r?\n/)) {
-    if (!/LISTENING/i.test(line)) continue;
-    const m = line.match(/\s(?:127\.0\.0\.1|\[::1\]|0\.0\.0\.0|\[::\]):(\d+)\s/);
-    if (m) {
-      const port = Number(m[1]);
-      if (Number.isInteger(port) && port > 0 && port < 65536) ports.add(port);
-    }
-  }
-  return [...ports].sort((a, b) => a - b);
-}
-
-// 用桥接自己的客户端铸 Cookie 去调一个一元 RPC：只有真正的 DSH Web 会返回 result.ok === true。
-async function isDsh(port) {
-  try {
-    const api = new NodeApiClient(`http://127.0.0.1:${port}`, 1200, { tokenExplicit: false });
-    const reply = await api.callUnary('settings/describe', {});
-    return reply?.result?.ok === true;
-  } catch {
-    return false;
-  }
-}
-
-async function firstDshPort(ports) {
-  const queue = ports.slice();
-  let found = 0;
-  const workers = Array.from({ length: Math.min(8, queue.length) }, async () => {
-    while (queue.length && !found) {
-      const port = queue.shift();
-      if (await isDsh(port)) { found = port; return; }
-    }
-  });
-  await Promise.all(workers);
-  return found;
+  return scanListeningPorts();
 }
 
 const ports = localListeningPorts();

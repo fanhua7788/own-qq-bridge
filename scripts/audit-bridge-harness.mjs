@@ -26,6 +26,9 @@ import * as qqFaceNames from '../src/qq-face-names.js';
 import * as faceZip from '../src/face-zip.js';
 import * as stateAcl from '../src/state-acl.mjs';
 import { unwrap, createTurnCollector } from '../src/dsh-client.js';
+// DSH 端口自动发现（bridge.js 的运行时自愈用）。vm 沙箱里必须注入它的具名导出，
+// 否则 main() 里的 rediscoverDshBase() 会在**运行时** ReferenceError。
+import { discoverDshBaseUrl } from '../src/dsh-port-discovery.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 export async function bridgeHarness({ config = {}, savedState, files = {}, globals = {} } = {}) {
@@ -192,6 +195,9 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     NodeApiClient: class { constructor() { return api; } },
     SnowLumaWebSocketClient: FakeBot, text: (s) => s,
     discoverDshLaunchToken: () => '', unwrap, createTurnCollector,
+    // 端口自愈：vm 里给个桩，永远返回 null（不真去 netstat 探宿主机）。
+    // 这样 checkDsh 的 rediscover 分支走「没找到」的正常路径，不污染测试。
+    discoverDshBaseUrl: async () => null,
     ...markdown, ...sensitive, ...wait, ...safeFetch, ...forward, ...slang, ...sticker,
     ...modelPrices, ...tokenLedger, ...voiceLib, ...stateAcl, ...presetPrompt,
     ...qqFaceNames, ...faceZip,
