@@ -31,6 +31,8 @@ import { unwrap, createTurnCollector } from '../src/dsh-client.js';
 import { discoverDshBaseUrl } from '../src/dsh-port-discovery.js';
 // 会话外科修复的纯决策函数（bridge.js 里用到，vm 沙箱必须注入）
 import { isInvalidRequestError, pickForkSeq, shouldAttemptRepair } from '../src/session-repair.js';
+// 记忆沉淀定时器（bridge.js 的 startMemoryConsolidation 用）
+import { createMemoryConsolidation } from '../src/memory-consolidation.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 export async function bridgeHarness({ config = {}, savedState, files = {}, globals = {} } = {}) {
@@ -202,6 +204,8 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     discoverDshBaseUrl: async () => null,
     // 会话修复决策：纯函数，直接注入真实现（测试可以单独测它们）
     pickForkSeq, shouldAttemptRepair, isInvalidRequestError,
+    // 记忆沉淀：注入真工厂（它是纯定时器逻辑，不碰网络）
+    createMemoryConsolidation,
     ...markdown, ...sensitive, ...wait, ...safeFetch, ...forward, ...slang, ...sticker,
     ...modelPrices, ...tokenLedger, ...voiceLib, ...stateAcl, ...presetPrompt,
     ...qqFaceNames, ...faceZip,

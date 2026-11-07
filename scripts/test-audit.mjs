@@ -71,6 +71,9 @@ const tests = [
   // 实测排除超限（29 万就炸、72 万曾经正常）；用 session/fork 切掉坏回合即可，
   // 不需要清空上下文。这里钉住 fork 点计算、修复判据、400 判据。
   'test-session-repair.mjs',
+  // 记忆沉淀（2026-11-07）：每天 23:40 递一句话，让她把今天值得长期留着的写进
+  // data/生活/memory.json。上下文会被压缩/fork，磁盘上的记忆才是她的连续性。
+  'test-memory-consolidation.mjs',
   // 体检修复回归：无令牌智能体调用面、send-burst 失败回滚、唤醒限频重试、
   // 定时器类暂存唤醒补发、collector 生命周期、ownerQQ 覆盖语义、预设名校验、
   // wake triggers 白名单、memory-update 边界、wait 租约归一化、md/黑话/表情/账本；

@@ -73,6 +73,8 @@ import { createLifeStore, resolveLifeDir } from './life-store.js';
 import { createDailyRoutine } from './daily-routine.js';
 // 每周一次的「课表周次核对」静默提示（课表按周次变化，她的记忆是静态快照）
 import { createWeeklySchedule } from './weekly-schedule.js';
+// 每天一次的「记忆沉淀」静默提示（把今天值得长期留着的写进磁盘上的记忆库）
+import { createMemoryConsolidation } from './memory-consolidation.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -10554,6 +10556,36 @@ ${rows ? `<ul>${rows}</ul>` : '<p class="empty">工坊还空着——她还没�
       log(`[weekly] 启动失败（不影响桥接）: ${e?.message ?? e}`);
     }
   }
+  // 每天一次的「记忆沉淀」：递一句话让她把今天值得长期留着的写进 data/生活/memory.json。
+  // 和 startMemoryTidy 的分工：tidy 是**确定性**去重/限额（每 7 天），不懂语义；
+  // 这个是每天一次、由她自己判断该记什么。上下文会被压缩/fork，磁盘上的记忆才是她的连续性。
+  let memoryConsolidation = null;
+  function startMemoryConsolidation() {
+    try {
+      if (memoryConsolidation) memoryConsolidation.stop();
+      const raw = readJsonSafe(path.join(ROOT, 'config.json'), {});
+      const mc = raw && typeof raw === 'object' && raw.memoryConsolidation && typeof raw.memoryConsolidation === 'object' ? raw.memoryConsolidation : {};
+      if (mc.enabled === false) { log('[memory] config.json 里 memoryConsolidation.enabled=false，已跳过'); return; }
+      if (!cfg.ownerQQ) { log('[memory] 没有 ownerQQ，跳过'); return; }
+      const ownerKey = 'private:' + String(cfg.ownerQQ);
+      memoryConsolidation = createMemoryConsolidation({
+        statePath: path.join(STATE_DIR, 'memory-consolidation.json'),
+        at: typeof mc.at === 'string' && /^\d{1,2}:\d{2}$/.test(mc.at.trim()) ? mc.at.trim() : undefined,
+        graceMs: Number(mc.graceHours) > 0 ? Number(mc.graceHours) * 3600000 : undefined,
+        log: (m, ...rest) => log(`[memory] ${m}${rest.length ? ' ' + rest.join(' ') : ''}`),
+        deliver: async (text) => {
+          if (socialV2.paused) throw new Error('socialV2 已暂停');
+          if (currentMode !== 'reserved2') throw new Error('当前不是 reserved2 模式');
+          const sp = silentPromptV2(ownerKey, text);
+          const result = await deliverPrompt(ownerKey, sp.text, { silent: true, cardInline: sp.cardInline });
+          if (result && result.ok === false) throw new Error(result.error || '投递被拒绝');
+        },
+      });
+      memoryConsolidation.start();
+    } catch (e) {
+      log(`[memory] 启动失败（不影响桥接）: ${e?.message ?? e}`);
+    }
+  }
   function startDailyRoutine() {
     try {
       if (dailyRoutine) dailyRoutine.stop();
@@ -10794,6 +10826,7 @@ ${rows ? `<ul>${rows}</ul>` : '<p class="empty">工坊还空着——她还没�
     startOwnLife();
     startDailyRoutine();
     startWeeklySchedule();
+    startMemoryConsolidation();
     startReminderRunner();
     startMemoryTidy();
     startEnvWarmer();
