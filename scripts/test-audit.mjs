@@ -67,6 +67,10 @@ const tests = [
   // DSH 端口自动发现（2026-11-07）：DSH 桌面版 --port 0，每次重启端口都变，
   // 旧实现把 baseUrl 钉死在创建时 → checkDsh 永远失败 → dshReady 永远 false。
   'test-dsh-port-discovery.mjs',
+  // 会话「外科修复」（2026-11-07）：历史里混进结构坏消息后每个请求都 400，
+  // 实测排除超限（29 万就炸、72 万曾经正常）；用 session/fork 切掉坏回合即可，
+  // 不需要清空上下文。这里钉住 fork 点计算、修复判据、400 判据。
+  'test-session-repair.mjs',
   // 体检修复回归：无令牌智能体调用面、send-burst 失败回滚、唤醒限频重试、
   // 定时器类暂存唤醒补发、collector 生命周期、ownerQQ 覆盖语义、预设名校验、
   // wake triggers 白名单、memory-update 边界、wait 租约归一化、md/黑话/表情/账本；

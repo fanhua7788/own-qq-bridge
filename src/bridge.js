@@ -19,6 +19,8 @@ import { SnowLumaWebSocketClient, text } from '@snowluma/sdk';
 import { NodeApiClient, unwrap, createTurnCollector, discoverDshLaunchToken } from './dsh-client.js';
 // DSH 端口自动发现（DSH 桌面版 --port 0，每次重启端口都变；运行时自愈用）
 import { discoverDshBaseUrl } from './dsh-port-discovery.js';
+// 会话「外科修复」的纯决策逻辑（挑 fork 点 / 判断该不该修 / 判断是不是 400）
+import { isInvalidRequestError, pickForkSeq, shouldAttemptRepair } from './session-repair.js';
 import { mdToPlain, splitForQQ, truncateText, truncateTextTail } from './md-to-plain.js';
 import { SENSITIVE_RE } from './sensitive.js';
 import { looksLikeUnfinished } from './v2-wait.js';
@@ -2705,6 +2707,12 @@ async function main() {
     }
   }
   const collectors = new Map(); // sessionId -> turn collector
+  // key -> 连续多少次 INVALID_REQUEST(400) 未恢复。回合成功时清零。
+  // 用途：会话历史里混进「结构坏消息」后，之后每个请求都会 400（实测：上下文才 29 万，
+  // 远未超限；同样大小的干净历史则正常）。连击到阈值就用 session/fork 做外科修复。
+  const invalidRequestStreak = new Map();
+  // key -> 已经尝试过的修复次数（每次修复成功/失败后递增，防止无限 fork）
+  const sessionRepairAttempts = new Map();
   const sendToolSucceededSessions = new Set(); // sessionId：当前 turn 内 MCP 发送类工具至少成功一次
   const v2TurnStartAt = new Map(); // sessionId -> timestamp：reserved2 turn 开始时间，用于判断是否“无行动”
   const toolCallNames = new Map(); // sessionId -> Map<callId, toolName>：用于结果日志关联工具名
@@ -3127,6 +3135,103 @@ async function main() {
     saveSocialV2State();
     stopRetiredSessionWork(sessionId, key);
     log(`会话权限已变化，停用旧映射 ${key} -> ${sessionId}`);
+  }
+
+  // ── 会话「外科修复」：用 session/fork 切掉坏掉的那一段，不清空 ──────────────
+  //
+  // 背景（2026-11-07 实测两天，证据链完整）：
+  //   会话历史里一旦混进一条**结构坏消息**，之后**每一个**请求都会
+  //   `400 INVALID_REQUEST`，人工只能「清空上下文」。但实测排除了超限：
+  //     · 出错时 pressure = 294,087（窗口的 28%），max_tokens = 256,000，总计 55 万（52%）
+  //     · 同一天里 726,784 的输入曾经正常跑过（更大的成功、更小的失败）
+  //     · 两次首次发作都紧跟 own-life 投递 → 她调 qzone_feeds → 3 秒后首个请求即 400
+  //   决定性验证：拿死掉的 session-example 用 fork(atSeq=1354) 重开——
+  //     · 原会话 74 回合（含坏 turn 67~78）→ 永久 400
+  //     · 分叉后 66 回合（只切掉坏的一段）→ **同一个请求正常回复「正常」**
+  //     · 分叉后上下文 295,422，和出错时几乎一样 → 与大小无关，是结构问题
+  //
+  // 所以正确解法不是「清空」，而是「从最后一个正常回合处 fork」：
+  //   · 之前全部历史原样保留（她的记忆、聊过的事都在）
+  //   · 只丢掉坏掉的那一段
+  //   · 旧会话留在 DSH 里不删（可回查，fork 是只读派生）
+  //
+  // fork 点怎么定：`session/projections` 的 turnOutline 每回合都带 seq 和 response。
+  //   找最后一个 response 非空的回合 i，取 turns[i+1].seq - 1（即该回合结束、下一回合开始前）。
+  //   实测 turn66.seq=1340 / turn67.seq=1355 → atSeq=1354 正好保住 turn 66 的回复。
+  async function findLastGoodForkSeq(sessionId) {
+    const pj = await api.callUnary('session/projections', { sessionId });
+    const value = pj?.result?.ok ? pj.result.value : null;
+    const turns = Array.isArray(value?.values?.turnOutline) ? value.values.turnOutline : [];
+    const picked = pickForkSeq(turns);
+    return picked ? picked.atSeq : 0;
+  }
+
+  /**
+   * 尝试把 key 的会话「外科修复」到最后一个正常回合处。
+   * @returns {Promise<boolean>} 是否真的换成了新会话
+   */
+  async function repairSessionByFork(key, reason = '') {
+    const sessionId = state.sessions[key];
+    if (!sessionId) return false;
+    let atSeq = 0;
+    try {
+      atSeq = await findLastGoodForkSeq(sessionId);
+    } catch (error) {
+      log(`[repair] 读 ${key} 的回合投影失败：${error?.message ?? error}`);
+      return false;
+    }
+    if (!atSeq) {
+      log(`[repair] ${key} 没有可切掉的坏回合（或全部成功），不 fork——400 可能来自别的原因，不擅自动它`);
+      return false;
+    }
+    let newSessionId = '';
+    try {
+      const fork = await api.callUnary('session/fork', { sessionId, atSeq });
+      if (!fork?.result?.ok) {
+        log(`[repair] ${key} fork 被拒（atSeq=${atSeq}）：${JSON.stringify(fork?.result?.error ?? null)}`);
+        return false;
+      }
+      newSessionId = String(fork.result.value?.sessionId ?? '');
+    } catch (error) {
+      log(`[repair] ${key} fork 异常：${error?.message ?? error}`);
+      return false;
+    }
+    if (!newSessionId) return false;
+
+    // 换映射：先按「退役」清理所有按 sessionId 记账的内存态（不归档旧会话，
+    // 让它留在 DSH 里可回查），再把新会话挂上去。
+    const oldSessionId = sessionId;
+    const policy = state.sessionPolicies[key];
+    try {
+      for (const map of [collectors, sessionModels, modelAppliedSessions, pendingSendToolCalls, toolCallNames, v2TurnStartAt]) {
+        map.delete(oldSessionId);
+      }
+      for (const set of [sendToolSucceededSessions, turnLeaseNoted, social.silentTurns, social.exitingSessions]) {
+        set?.delete?.(oldSessionId);
+      }
+      reverse.delete(oldSessionId);
+      try { api.events.forget?.(oldSessionId); } catch { /* 老会话退订失败不影响新会话 */ }
+      state.sessions[key] = newSessionId;
+      if (policy !== undefined) state.sessionPolicies[key] = policy;
+      reverse.set(newSessionId, key);
+      saveState();
+      api.events.follow(newSessionId);
+      try { await ensureChatModel(newSessionId); } catch (error) {
+        log(`[repair] 新会话设模型失败（不影响历史）：${error?.message ?? error}`);
+      }
+    } catch (error) {
+      log(`[repair] ${key} 换映射失败：${error?.message ?? error}`);
+      return false;
+    }
+    const turns = await (async () => {
+      try {
+        const pj = await api.callUnary('session/projections', { sessionId: newSessionId });
+        return pj?.result?.value?.values?.turnOutline?.length ?? '?';
+      } catch { return '?'; }
+    })();
+    log(`🔧 [repair] ${key} 会话已外科修复：${oldSessionId} → ${newSessionId}（atSeq=${atSeq}，保留 ${turns} 个回合，上下文不清空）${reason ? ' 原因：' + reason : ''}`);
+    appendActivity(`${key} 会话已外科修复（切掉坏回合，历史保留）`);
+    return true;
   }
 
   function reconcileSessionPolicies() {
@@ -13253,6 +13358,12 @@ ${rows ? `<ul>${rows}</ul>` : '<p class="empty">工坊还空着——她还没�
               // 繁忙期间被暂存的唤醒原因：当前 turn 结束后补一次（定时器类与消息类语义不同，
               // 详见 replayPendingWakeReasonsV2 的注释）。
               replayPendingWakeReasonsV2(key);
+              // 回合正常收尾 = 这个会话的请求链路是好的，清掉 400 连击计数（否则下次
+              // 偶发一次 400 就会被误判成「历史结构坏了」而去 fork）。
+              if (ended.reason.kind !== 'error') {
+                invalidRequestStreak.delete(key);
+                sessionRepairAttempts.delete(key);
+              }
               if (ended.reason.kind === 'completed' && ended.text.trim()) {
                 const plain = mdToPlain(ended.text);
                 // 纯 Markdown/空白输出按“无文本”处理，避免后续 planSocialTimeline 拿空串崩溃。
@@ -13394,6 +13505,40 @@ ${rows ? `<ul>${rows}</ul>` : '<p class="empty">工坊还空着——她还没�
                 } catch { /* 诊断代码不能影响主链路 */ }
                 appendActivity(`${key} agent 处理出错：${safeMsg.slice(0, 80)}`);
                 await sendToQQ(key, `⚠️ agent 处理出错：${safeMsg}`);
+                // ── 只对「结构坏消息」型的 400 做外科修复 ──────────────────────
+                //
+                // 判据刻意收得很紧，避免把「配额/网络/临时故障」也当成需要动历史的病：
+                //   ① 必须是 INVALID_REQUEST / status 400（provider 明确说请求非法）
+                //   ② 必须连续 2 次（单次可能只是瞬时抖动）
+                //   ③ 必须真的能找到「最后一个正常回合之前的切点」（findLastGoodForkSeq 自己会判断）
+                //   ④ 每个会话最多修复 2 次，修不好就如实报错，绝不自动清空
+                // 满足才 fork：切掉坏段，**之前的历史全部保留**。
+                const isInvalidRequest = isInvalidRequestError(errObj);
+                // 总开关：config.json 的 socialV2.sessionRepair.enabled=false 可一键关掉
+                // 自动修复（默认开）。误判代价虽小（fork 不删旧会话、历史保留），
+                // 但动历史这种事应该给主人留一个明确的刹车。
+                const repairEnabled = cfg.socialV2?.sessionRepair?.enabled !== false;
+                if (isInvalidRequest && repairEnabled) {
+                  const streak = (invalidRequestStreak.get(key) || 0) + 1;
+                  invalidRequestStreak.set(key, streak);
+                  const already = sessionRepairAttempts.get(key) || 0;
+                  if (shouldAttemptRepair({ streak, attempts: already })) {
+                    sessionRepairAttempts.set(key, already + 1);
+                    log(`🔧 (${key}) 连续 ${streak} 次 400 INVALID_REQUEST，尝试用 fork 外科修复（不清空历史，第 ${already + 1}/2 次）`);
+                    const repaired = await repairSessionByFork(key, `连续 ${streak} 次 INVALID_REQUEST`);
+                    if (repaired) {
+                      invalidRequestStreak.delete(key);
+                      sessionRepairAttempts.delete(key);
+                      await sendToQQ(key, '🔧 刚才那段对话里有一条消息把上下文弄坏了，我已经把它单独摘掉——之前的聊天都还在。');
+                    } else {
+                      log(`   (${key}) 外科修复未生效（可能不是历史结构问题）；不自动清空，请人工判断`);
+                    }
+                  } else if (already >= 2) {
+                    log(`   (${key}) 已修复过 ${already} 次仍 400——这不像历史结构问题，停止自动修复，请人工排查`);
+                  } else {
+                    log(`   (${key}) 400 连击 ${streak}/2，再失败一次就尝试外科修复`);
+                  }
+                }
                 if (isFarewell) {
                   const st = socialState(key);
                   if (st.phase === 'exiting') {

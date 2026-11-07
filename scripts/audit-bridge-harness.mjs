@@ -29,6 +29,8 @@ import { unwrap, createTurnCollector } from '../src/dsh-client.js';
 // DSH 端口自动发现（bridge.js 的运行时自愈用）。vm 沙箱里必须注入它的具名导出，
 // 否则 main() 里的 rediscoverDshBase() 会在**运行时** ReferenceError。
 import { discoverDshBaseUrl } from '../src/dsh-port-discovery.js';
+// 会话外科修复的纯决策函数（bridge.js 里用到，vm 沙箱必须注入）
+import { isInvalidRequestError, pickForkSeq, shouldAttemptRepair } from '../src/session-repair.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 export async function bridgeHarness({ config = {}, savedState, files = {}, globals = {} } = {}) {
@@ -198,6 +200,8 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     // 端口自愈：vm 里给个桩，永远返回 null（不真去 netstat 探宿主机）。
     // 这样 checkDsh 的 rediscover 分支走「没找到」的正常路径，不污染测试。
     discoverDshBaseUrl: async () => null,
+    // 会话修复决策：纯函数，直接注入真实现（测试可以单独测它们）
+    pickForkSeq, shouldAttemptRepair, isInvalidRequestError,
     ...markdown, ...sensitive, ...wait, ...safeFetch, ...forward, ...slang, ...sticker,
     ...modelPrices, ...tokenLedger, ...voiceLib, ...stateAcl, ...presetPrompt,
     ...qqFaceNames, ...faceZip,
