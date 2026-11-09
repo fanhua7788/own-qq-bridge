@@ -74,6 +74,9 @@ const tests = [
   // 记忆沉淀（2026-11-07）：每天 23:40 递一句话，让她把今天值得长期留着的写进
   // data/生活/memory.json。上下文会被压缩/fork，磁盘上的记忆才是她的连续性。
   'test-memory-consolidation.mjs',
+  // 提示词段顺序（2026-11-09）：缓存是前缀匹配，把「每轮都变」的段放前面会让后面
+  // 40 万 token 全部失效 → 单轮从 3 秒变 30 分钟 → 回合不结束 → 她回不了消息。
+  'test-prompt-cache-order.mjs',
   // 体检修复回归：无令牌智能体调用面、send-burst 失败回滚、唤醒限频重试、
   // 定时器类暂存唤醒补发、collector 生命周期、ownerQQ 覆盖语义、预设名校验、
   // wake triggers 白名单、memory-update 边界、wait 租约归一化、md/黑话/表情/账本；

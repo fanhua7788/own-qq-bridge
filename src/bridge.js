@@ -11901,8 +11901,14 @@ ${rows ? `<ul>${rows}</ul>` : '<p class="empty">工坊还空着——她还没�
       + '不要出现这些句式：“作为……”“我理解你的感受”“希望能帮到你”“有什么我可以帮你”“总的来说”“首先/其次/最后”“我在这里陪着你”“让我们一起”。\n'
       + '不必每句都给建议、都给总结、都接得很热情；可以只回一个“嗯”，可以答非所问，可以有半句话和改口。\n\n';
     const stickerCfg = cfg.socialV2?.sticker ?? {};
-    const stickerLine = stickerCfg.enabled !== false && stickerCfg.includeInPrompt !== false
-      ? `${buildStickerStrategyHint({ collectedCount: stickerEntries.length })}\n${buildStickerContext(stickerEntries, stickerCfg.promptMaxStickers ?? 8)}\n\n`
+    // 拆成两段（2026-11-09）：策略是静态的（可缓存），候选表情清单偶尔才变。
+    // 原来合成一段放在第 7 位，一旦候选变化就把后面 40 万 token 的缓存全废掉。
+    const stickerEnabled = stickerCfg.enabled !== false && stickerCfg.includeInPrompt !== false;
+    const stickerStrategyLine = stickerEnabled
+      ? `${buildStickerStrategyHint({ collectedCount: stickerEntries.length })}\n`
+      : '';
+    const stickerContextLine = stickerEnabled
+      ? `${buildStickerContext(stickerEntries, stickerCfg.promptMaxStickers ?? 8)}\n\n`
       : '';
     // 她连发一堆纯文字不配图时点名提一句（阈值/冷却/候选张数都在 socialV2.sticker 段）。
     // _nudgeReady 把会话令牌塞进去，让提醒里的示例命令是**可直接照抄的一行**——
@@ -11955,7 +11961,31 @@ ${rows ? `<ul>${rows}</ul>` : '<p class="empty">工坊还空着——她还没�
     const initialPromptLine = initialPromptText ? `${initialPromptText}\n\n` : '';
     // 时间感放在 base 的最末尾：紧接着就是【唤醒】原因与行动指令，位置最显眼。
     const timeSenseLine = buildTimeSenseLine(st);
-    const base = roleLine + identityLine + tokenLine + initialPromptLine + antiAiLine + proactiveLine + stickerLine + mediaNudgeLine + replyLine + statusLine + wakeLine + memoryLine + recapLine + diaryLine + lifeLine + participationLine + preSleepLine + timeSenseLine;
+    // ⚠️ 段顺序 = **缓存前缀稳定性**，不要随意调（2026-11-09 修的）。
+    //
+    // 事故：11-09 缓存命中率从 99.5% 崩到 79.8%，未命中从 60 万涨到 834 万（13.9 倍）。
+    // 单轮耗时从 3 秒变成 30 分钟，于是她的回合迟迟不结束 → 桥接判「会话繁忙」→
+    // 他发的三条消息（18:16/18:16/18:27）全被暂存、一句都没回。
+    //
+    // 根因：provider 的 prompt cache 是**前缀匹配**，从第一条不同的 token 起后面全部失效。
+    // 原来把「每轮都变」的内容放在第 7~11 位：
+    //     roleLine + identityLine + tokenLine + initialPromptLine + antiAiLine
+    //   + proactiveLine + stickerLine + mediaNudgeLine + replyLine + statusLine ...
+    //                     ↑ 配图提醒随机        ↑ 剩余静默秒数每轮变
+    // 一旦它们变化，后面 12 段（记忆/日记/生活/时间感 ≈ 40 万 token）全部要重算。
+    // 实测正是这个特征：hit 稳定在 ~24k（前面几段），miss 40 万（后面全部）。
+    //
+    // 现在按**变化频率**排：静态 → 每天级 → 每轮变。
+    //   静态段（角色/反AI味/积极性/能做的事/沉睡规则/表情策略）永远可命中；
+    //   每天变的（记忆/日记/参与度）在第二梯队，一天只失效一次；
+    //   每轮变的（配图提醒/首回复节奏/此刻状态/唤醒配置/时间感）全部压到末尾，
+    //   失效范围只限末尾一小段。
+    const base = roleLine + identityLine + tokenLine + initialPromptLine + antiAiLine
+      + proactiveLine + idleMenuLine + preSleepLine
+      + stickerStrategyLine + memoryLine + diaryLine + participationLine
+      + stickerContextLine + recapLine
+      // ↓ 以下每轮都可能变：越靠后越好
+      + mediaNudgeLine + replyLine + statusLine + wakeLine + lifeLine + timeSenseLine;
     // 唤醒原因里的那条消息本身多旧：`atMention@seq194` 这种形态能反查到原消息。
     const triggeredSeq = wakeReasonSeq(reason);
     const triggeredMsg = triggeredSeq ? findV2MessageBySeq(st, triggeredSeq) : null;
