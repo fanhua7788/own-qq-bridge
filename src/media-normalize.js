@@ -57,6 +57,7 @@ const HARD_MAX_MODEL_BYTES = Math.floor(3.0 * 1024 * 1024);
 // ── 格式探测（纯函数，可单测） ────────────────────────────────────────────
 
 const clampInt = (value, min, max, fallback) => {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return fallback;
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
   return Math.min(max, Math.max(min, Math.round(n)));

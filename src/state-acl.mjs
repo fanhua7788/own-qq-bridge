@@ -68,6 +68,12 @@ export function isHardened(target) {
   return !hasInheritedPermissionAce(out) && !hasPermissiveTrustee(out);
 }
 
+/** icacls 输出是否包含权限不足或处理失败（兼容中英文 Windows 系统）。 */
+function hasIcaclsFailure(out, status) {
+  if (status && status !== 0) return true;
+  return /access is denied|拒绝访问|Failed processing [1-9]|处理\s*[1-9]\d*\s*个文件时失败/i.test(String(out ?? ''));
+}
+
 /**
  * 收紧一个**目录**及其整棵子树的权限。
  * @param {string} dir - 目标目录。
@@ -90,14 +96,17 @@ export function hardenDir(dir) {
     const res = icacls(args);
     const out = `${res.stdout ?? ''}${res.stderr ?? ''}`;
     if (res.error) return { ok: false, detail: res.error.message };
-    // /C 会让 icacls 继续处理剩余文件、即使全失败退出码仍是 0，所以必须看输出。
-    if (/access is denied/i.test(out)) {
-      return { ok: false, detail: out.split('\n').filter(Boolean).slice(-3).join(' / ') };
+    // /C 会让 icacls 继续处理剩余文件、即使全失败退出码仍是 0，所以必须同时检查中英文失败输出。
+    if (hasIcaclsFailure(out, res.status)) {
+      return { ok: false, detail: out.split('\n').filter(Boolean).slice(-3).join(' / ') || `icacls exit ${res.status}` };
     }
   }
-  // 自检：属主必须仍能读到目录内容（防止把 DACL 清空这种"成功"的破坏）。
+  // 自检：属主必须仍能读到目录内容（防止把 DACL 清空这种"成功"的破坏），且权限确实已收紧。
   try { fs.readdirSync(dir); }
   catch (error) { return { ok: false, detail: `收紧后目录已不可读，请检查 ACL（${error?.message ?? error}）` }; }
+  if (!isHardened(dir)) {
+    return { ok: false, detail: 'icacls 执行后回读校验未通过（可能因权限不足或非英文系统提示导致未生效）' };
+  }
   return { ok: true, detail: 'icacls' };
 }
 
@@ -117,8 +126,11 @@ export function hardenFile(file) {
     '/grant:r', `${user}:F`, '/grant:r', 'SYSTEM:F', '/grant:r', 'Administrators:F', '/C', '/Q']);
   const out = `${res.stdout ?? ''}${res.stderr ?? ''}`;
   if (res.error) return { ok: false, detail: res.error.message };
-  if (/access is denied/i.test(out)) {
-    return { ok: false, detail: out.split('\n').filter(Boolean).slice(-2).join(' / ') };
+  if (hasIcaclsFailure(out, res.status)) {
+    return { ok: false, detail: out.split('\n').filter(Boolean).slice(-2).join(' / ') || `icacls exit ${res.status}` };
+  }
+  if (!isHardened(file)) {
+    return { ok: false, detail: 'icacls 执行后回读校验未通过（可能因权限不足导致未生效）' };
   }
   return { ok: true, detail: 'icacls' };
 }

@@ -4135,7 +4135,7 @@ function renderSlangPanel() {
   box.querySelectorAll('[data-slang-confirm]').forEach((btn) => btn.addEventListener('click', () => openSlangModal(btn.dataset.slangConfirm, 'confirm')));
   box.querySelectorAll('[data-slang-edit]').forEach((btn) => btn.addEventListener('click', () => openSlangModal(btn.dataset.slangEdit, 'edit')));
   box.querySelectorAll('[data-slang-reject]').forEach((btn) => btn.addEventListener('click', async () => {
-    const r2 = await api('/api/slang/' + btn.dataset.slangReject + '/reject', 'POST', {});
+    const r2 = await api('/api/slang/' + encodeURIComponent(btn.dataset.slangReject) + '/reject', 'POST', {});
     if (!r2.ok) alert(r2.error || '拒绝失败');
     setSlangMsg(r2.ok ? '✅ 已拒绝' : ('❌ ' + (r2.error || '失败')), r2.ok);
     refreshSlang();
@@ -4143,14 +4143,14 @@ function renderSlangPanel() {
   box.querySelectorAll('[data-slang-restore]').forEach((btn) => btn.addEventListener('click', async () => {
     const e = slangEntriesCache.find((x) => x.id === btn.dataset.slangRestore);
     if (!e) return;
-    const r2 = await api('/api/slang/' + e.id, 'PATCH', { status: 'candidate' });
+    const r2 = await api('/api/slang/' + encodeURIComponent(e.id), 'PATCH', { status: 'candidate' });
     if (!r2.ok) alert(r2.error || '恢复失败');
     setSlangMsg(r2.ok ? '✅ 已恢复为候选' : ('❌ ' + (r2.error || '失败')), r2.ok);
     refreshSlang();
   }));
   box.querySelectorAll('[data-slang-del]').forEach((btn) => btn.addEventListener('click', async () => {
     if (!confirm('确定删除该黑话？')) return;
-    const r2 = await api('/api/slang/' + btn.dataset.slangDel, 'DELETE', {});
+    const r2 = await api('/api/slang/' + encodeURIComponent(btn.dataset.slangDel), 'DELETE', {});
     if (!r2.ok) alert(r2.error || '删除失败');
     setSlangMsg(r2.ok ? '✅ 已删除' : ('❌ ' + (r2.error || '失败')), r2.ok);
     slangSelected.delete(btn.dataset.slangDel);
@@ -4863,14 +4863,14 @@ function renderUsageConversations(r) {
       + `<td class="num">${usageNum(b.cacheHit)}</td>`
       + `<td class="num">${usagePct(usageRate(b))}</td>`
       + `<td class="num">${usageNum(b.output)}</td>`
-      + `<td class="num">${usageMoney(c.cost, sym)}</td>`
+      + `<td class="num">${esc(usageMoney(c.cost, sym))}</td>`
       + `<td>${usageBar(maxCost > 0 ? (Number(c.cost) || 0) / maxCost : 0)}</td>`
       + '</tr>';
   }
   html += '</table>';
   const totals = r.totals || {};
   if (Number(totals.unattributedCost) > 0) {
-    html += `<div class="meta" style="padding:8px 10px">其中 ${usageMoney(totals.unattributedCost, sym)} 来自更早的回合：它们只剩累计值（在逐轮快照窗口之外），无法再拆到具体某一轮。</div>`;
+    html += `<div class="meta" style="padding:8px 10px">其中 ${esc(usageMoney(totals.unattributedCost, sym))} 来自更早的回合：它们只剩累计值（在逐轮快照窗口之外），无法再拆到具体某一轮。</div>`;
   }
   if (totals.estimated) {
     html += '<div class="meta" style="padding:8px 10px">⚠️ 有模型未登记在价目表里，这部分按 <code>deepseek-flash</code> 兜底价估算，可在 <code>config.json</code> 的 <code>pricing.models</code> 补充。</div>';
@@ -4909,7 +4909,7 @@ function renderUsageTurns(r) {
       + `<td class="num">${usageNum(b.cacheHit)}</td>`
       + `<td class="num">${usagePct(usageRate(b))}</td>`
       + `<td class="num">${usageNum(b.output)}</td>`
-      + `<td class="num">${usageMoney(t.cost, sym)}</td>`
+      + `<td class="num">${esc(usageMoney(t.cost, sym))}</td>`
       + `<td>${usageTierTag(t.tier)}</td>`
       + '</tr>';
   }
@@ -4931,7 +4931,7 @@ function renderUsageRecent(r) {
       + `<td class="num">${usageNum(e.cacheMiss)}</td>`
       + `<td class="num">${usageNum(e.cacheHit)}</td>`
       + `<td class="num">${usageNum(e.output)}</td>`
-      + `<td class="num">${usageMoney(e.cost, sym)}</td>`
+      + `<td class="num">${esc(usageMoney(e.cost, sym))}</td>`
       + `<td>${usageTierTag(e.tier)}</td>`
       + '</tr>';
   }

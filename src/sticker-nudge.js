@@ -78,7 +78,7 @@ export function createStickerNudge(opts = {}) {
     if (!receiptsFile) return { ok: false, reason: 'no-receipts-file' };
     let raw = '';
     try {
-      raw = fs.readFileSync(receiptsFile, 'utf8');
+      raw = fs.readFileSync(receiptsFile, 'utf8').replace(/^\uFEFF/, '');
     } catch {
       return { ok: false, reason: 'unreadable' };
     }
@@ -126,19 +126,19 @@ export function createStickerNudge(opts = {}) {
    */
   function line(key, stickerCfg = {}) {
     if (stickerCfg && stickerCfg.nudge === false) return '';
+    const toNonNeg = (raw, fallback) => {
+      if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return fallback;
+      const n = Number(raw);
+      return Number.isFinite(n) && n >= 0 ? n : fallback;
+    };
     const after = Math.max(2, Number(stickerCfg?.nudgeAfterTexts) || DEFAULTS.afterTexts);
-    const want = Math.max(0, Math.min(4, Number(stickerCfg?.nudgeCandidates ?? DEFAULTS.candidates)));
+    const want = Math.max(0, Math.min(4, toNonNeg(stickerCfg?.nudgeCandidates, DEFAULTS.candidates)));
     const s = peek(key);
     if (s.texts < after) return '';
 
-    // 2026-10-28 复盘（第二版）：原来「冷却=连发条数」对**活跃对话**是反的。
-    // 她 11:59 收到提醒后 30 分钟内又发了 6 条纯文字，冷却 6 条内不再提，
-    // 而连发数又回不到触发点 → 之后 16 条一条提醒都没有。
-    // 聊天越热越该提醒她「顺手补一张」，所以冷却改成**按时间**算。
     const nowTs = Date.now();
-    // ★ 用 ?? 而不是 ||：冷却 0 分钟（测试/临时关掉冷却）是合法值，
-    //   `||` 会把 0 当 falsy 退回默认 20 分钟，导致「设了 0 还是不提」。
-    const cooldownMs = Math.max(0, Number(stickerCfg?.nudgeCooldownMinutes ?? DEFAULTS.cooldownMinutes)) * 60000;
+    // 冷却 0 分钟（测试/临时关掉冷却）是合法值；空串/null/undefined 回落默认值。
+    const cooldownMs = toNonNeg(stickerCfg?.nudgeCooldownMinutes, DEFAULTS.cooldownMinutes) * 60000;
     if (s.lastNudgeAt && cooldownMs > 0 && nowTs - s.lastNudgeAt < cooldownMs) return '';
     s.lastNudgeAt = nowTs;
     s.nudgedAtTexts = s.texts;

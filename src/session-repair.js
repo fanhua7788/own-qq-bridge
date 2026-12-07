@@ -27,8 +27,8 @@
  *   fork 点 = turns[i + 1].seq - 1
  *   即：保住第 i 个回合的提示与回复，切掉它之后的全部事件。
  *
- * 实测对照（session-example）：
- *   turn 66 seq=1340 response="正常回复"   ← 最后一个正常回合
+ * 实测对照示例：
+ *   turn 66 seq=1340 response="正常回复"     ← 最后一个正常回合
  *   turn 67 seq=1355 response=""            ← 从这里开始每个请求都 400
  *   → atSeq = 1355 - 1 = 1354；fork 后 66 个回合，最后一个回复完好。
  *
@@ -53,7 +53,8 @@ export function pickForkSeq(turns) {
   const nextSeq = Number(turns[lastGood + 1]?.seq);
   if (!Number.isSafeInteger(nextSeq) || nextSeq <= 1) return null;
 
-  const turnValue = Number(turns[lastGood]?.turn);
+  const rawTurn = turns[lastGood]?.turn;
+  const turnValue = (rawTurn === null || rawTurn === undefined || rawTurn === '' || typeof rawTurn === 'boolean') ? NaN : Number(rawTurn);
   return {
     atSeq: nextSeq - 1,
     lastGoodTurn: Number.isSafeInteger(turnValue) ? turnValue : null,

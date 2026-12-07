@@ -1407,8 +1407,7 @@ async function segmentsToText(segments, options = {}) {
         break;
       }
       // 系统小黄脸（face 段）：QQ 自带的表情没有图片可看，只有数字 id。
-      // 以前这里只写「[表情5]」——她根本读不懂他发的是流泪还是得意
-      // （2026-10-27 真实事故：发送 /流泪 被误判成「得意」）。
+      // 以前这里只写「[表情5]」——模型容易误判表情情绪（如把 /流泪 误读成得意）。
       // 现在查本机静态表（src/qq-face-names.js）把它翻成名字。
       case 'face': out.push(facePlaceholder(d.id ?? d.face_id)); break;
       // 市场表情（mface）在部分网关实现里出现：有 summary 就用它，别让模型只看到 "[mface]"。
@@ -1719,13 +1718,18 @@ async function main() {
 
   function voiceCfg() {
     const v = cfg.socialV2?.voice ?? {};
+    const toNonNeg = (raw, fallback) => {
+      if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return fallback;
+      const n = Number(raw);
+      return Number.isFinite(n) && n >= 0 ? n : fallback;
+    };
     return {
       enabled: v.enabled !== false,
       dir: path.resolve(ROOT, String(v.dir ?? 'audio')),
       maxSeconds: Number(v.maxSeconds) > 0 ? Number(v.maxSeconds) : 300,
       maxBytes: Number(v.maxBytes) > 0 ? Number(v.maxBytes) : 20 * 1024 * 1024,
-      maxPerMinute: Number(v.maxPerMinute) >= 0 ? Number(v.maxPerMinute) : 2,
-      maxPerHour: Number(v.maxPerHour) >= 0 ? Number(v.maxPerHour) : 10,
+      maxPerMinute: toNonNeg(v.maxPerMinute, 2),
+      maxPerHour: toNonNeg(v.maxPerHour, 10),
       allowAbsolutePath: v.allowAbsolutePath === true,
       defaultVolume: Number(v.defaultVolume) > 0 ? Number(v.defaultVolume) : 1,
       loudness: v.loudness || 'normal',
@@ -1750,7 +1754,7 @@ async function main() {
    * 安全边界：**AI 只能从语音库目录里取文件**（防 prompt injection 拿任意本地文件当语音外发）。
    *
    * 历史坑（已修）：这里曾经在 `socialV2.voice.allowAbsolutePath: true` 时直接把 AI 给的
-   * 绝对路径交给 resolveAudioSource 解析，于是「AI 传 <abs-path>/sample.mp3」
+   * 绝对路径交给 resolveAudioSource 解析，于是「AI 传 <绝对路径>/任意.mp3」
    * 就能把本机任意音频（< 20 MB）发到群里 —— 而 inspectAudio 对「没有音频流」或
    * ffprobe 不可用的情况是放行的，等于把开关变成了任意文件外发通道。
    * 现在即使开了这个开关，也要求绝对路径**必须落在语音库目录之内**；
@@ -2022,7 +2026,7 @@ async function main() {
       const record = segments.find((s) => s?.type === 'record');
       if (!record) return null;
       // 注意：只回报「确认成功 + 时长」，**不回传 file/url**。
-      // 私聊消息里 get_msg 会把源文件路径塞进 url（如 <local-path>/audio/xxx.mp3），
+      // 私聊消息里 get_msg 会把源文件路径塞进 url（如 <本地路径>/audio/xxx.mp3），
       // 回给 AI 就等于把本机路径写进模型上下文（也会被敏感信息审计拦）。
       return {
         confirmed: true,
@@ -3030,12 +3034,17 @@ async function main() {
     const wanted = mode === 'reserved2' ? (cfg.socialV2?.agentPreset || cfg.agentPreset) : cfg.agentPreset;
     // 非主人会话（别人的私聊/群聊）挂客人版 preset：工具面只剩基础聊天 + 网页搜索，
     // 日记/说说/相册/生活状态等主人专属工具**物理不可见也调不动**（qq-tool-restrict-guest 硬白名单）。
-    // 客人 preset 没装（没跑 setup-dsh / 没重启 DSH）时退回主 preset 并告警——
-    // 退化为「提示词软约束」，不至于让别人会话整个建不出来。
+    // 安全优先（fail-closed）：客人 preset 不在 DSH 清单时拒绝回退到主人预设，
+    // 仅当用户显式配置 socialV2.allowGuestFallback: true 时才降级并告警。
     if (mode === 'reserved2' && String(key) !== `private:${String(cfg.ownerQQ ?? '')}`) {
       const guest = resolvePresetName('qq-chat-v2-guest', { strict: true });
       if (guest) return guest;
-      log(`⚠️ 客人 preset qq-chat-v2-guest 不在 DSH 可用清单，会话 ${key} 退回 ${wanted}（主人专属工具只有提示词约束；请运行 node scripts/setup-dsh.mjs 并重启 DSH 启用硬锁）`);
+      if (cfg.socialV2?.allowGuestFallback === true) {
+        log(`⚠️ 客人 preset qq-chat-v2-guest 不在 DSH 可用清单，因已显式开启 allowGuestFallback，会话 ${key} 退回 ${wanted}（请运行 node scripts/setup-dsh.mjs 并重启 DSH 启用硬锁）`);
+      } else {
+        log(`⛔ 客人 preset qq-chat-v2-guest 不在 DSH 可用清单，拒绝为非主人会话 ${key} 回退到主人预设 ${wanted}（请运行 node scripts/setup-dsh.mjs 并重启 DSH）`);
+        return undefined;
+      }
     }
     return resolvePresetName(wanted, { strict: true }) || undefined;
   }
@@ -3147,10 +3156,10 @@ async function main() {
   //     · 出错时 pressure = 294,087（窗口的 28%），max_tokens = 256,000，总计 55 万（52%）
   //     · 同一天里 726,784 的输入曾经正常跑过（更大的成功、更小的失败）
   //     · 两次首次发作都紧跟 own-life 投递 → 她调 qzone_feeds → 3 秒后首个请求即 400
-  //   决定性验证：拿死掉的 session-example 用 fork(atSeq=1354) 重开——
-  //     · 原会话 74 回合（含坏 turn 67~78）→ 永久 400
-  //     · 分叉后 66 回合（只切掉坏的一段）→ **同一个请求正常回复「正常」**
-  //     · 分叉后上下文 295,422，和出错时几乎一样 → 与大小无关，是结构问题
+  //   决定性验证：对出错会话用 fork(atSeq=1354) 重开——
+  //     · 原会话含坏回合 → 永久 400
+  //     · 分叉后切掉坏的一段 → 同一个请求立即恢复正常
+  //     · 分叉后上下文大小几乎不变 → 与大小无关，是结构问题
   //
   // 所以正确解法不是「清空」，而是「从最后一个正常回合处 fork」：
   //   · 之前全部历史原样保留（她的记忆、聊过的事都在）
@@ -3593,11 +3602,23 @@ async function main() {
   }
 
   // ── 工坊：作品链接 + 手机可看的页面 ──────────────────────────────────
-  // 控制台只监听 127.0.0.1，手机打不开；所以另起一个只读的 LAN 监听（默认 3101，
-  // config.json 的 works.lanPort 可改），只服务 /works 和 /w/<id>，同样要 consoleToken。
+  // 控制台只监听 127.0.0.1；仅当用户显式开启 works.lanEnabled: true 且 lanPort > 0 时，
+  // 才另起只读 LAN 监听（默认关闭，遵守「默认不绑 0.0.0.0」安全基线）。
   function worksLanPort() {
-    return Math.max(1, Math.min(65535, Number(cfg.works?.lanPort) || 3101));
+    const raw = cfg.works?.lanPort;
+    if (raw === 0 || raw === '0') return 0;
+    const n = Number(raw);
+    return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 3101;
   }
+
+  // AI 生成的作品 HTML 必须运行在隔离沙箱源（无 allow-same-origin），禁止读取同源
+  // consoleToken/localStorage、禁止调用控制台 API、禁止外连外发。
+  const WORK_SANDBOX_HEADERS = {
+    'content-security-policy': "sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; form-action 'none'",
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
+    'cache-control': 'no-store',
+  };
 
   function lanIpV4() {
     try {
@@ -3636,7 +3657,7 @@ h1{font-size:20px;margin:0 0 4px}p.sub{color:#8394a8;margin:0 0 18px;font-size:1
 ul{list-style:none;padding:0;margin:0}li{background:#18212e;border:1px solid #263447;border-radius:14px;padding:14px 16px;margin:0 0 10px;display:flex;align-items:center;gap:12px}
 a{color:#8fd0ff;text-decoration:none;font-size:16px;flex:1;word-break:break-all}a:active{opacity:.6}
 .meta{color:#6d7f94;font-size:12px;white-space:nowrap}.empty{color:#8394a8;font-size:14px;line-height:1.7}
-</style></head><body><h1>作品工坊</h1><p class="sub">你不在的时候她做的、写的东西 · 共 ${works.length} 件</p>
+</style></head><body><h1>作品工坊</h1><p class="sub">助手独立创作的小作品 · 共 ${works.length} 件</p>
 ${rows ? `<ul>${rows}</ul>` : '<p class="empty">工坊还空着——她还没做过东西。</p>'}</body></html>`;
   }
 
@@ -3831,7 +3852,7 @@ ${rows ? `<ul>${rows}</ul>` : '<p class="empty">工坊还空着——她还没�
         }
         if (!hasToken) {
           const tokenlessAgentAllowed = url.pathname === '/api/status'
-            || url.pathname.startsWith('/api/send/')
+            || (url.pathname.startsWith('/api/send/') && url.pathname !== '/api/send/voice')
             || url.pathname.startsWith('/api/images/');
           if (!tokenlessAgentAllowed) {
             sendJson({ ok: false, error: '未授权：该接口的智能体调用必须携带有效的会话令牌' }, 403);
@@ -3882,7 +3903,7 @@ ${rows ? `<ul>${rows}</ul>` : '<p class="empty">工坊还空着——她还没�
         // 管理端专用 v2 接口：带 agent token 的请求一律拒绝，防止 MCP 工具越权访问控制台功能
         // /api/socialV2/initial-prompt 也在这里：它是操作者写给 AI 的"环境背景"，
         // 让 AI 自己读/改等于把控制台的管理输入（以及未来可能写入的其它群信息）交给会话主体。
-        const adminOnlyV2Paths = ['/api/socialV2/config', '/api/socialV2/activity', '/api/socialV2/reset', '/api/socialV2/states', '/api/socialV2/wake', '/api/socialV2/initial-prompt'];
+        const adminOnlyV2Paths = ['/api/socialV2/config', '/api/socialV2/activity', '/api/socialV2/reset', '/api/socialV2/states', '/api/socialV2/wake', '/api/socialV2/initial-prompt', '/api/socialV2/sendlog', '/api/socialV2/card-reset'];
         if (req.headers['x-agent-token'] && (adminOnlyV2Paths.includes(url.pathname) || (url.pathname === '/api/socialV2/feedback' && req.method === 'GET') || (url.pathname === '/api/socialV2/tool-log' && req.method === 'GET'))) {
           sendJson({ ok: false, error: '该接口仅控制台可用' }, 403);
           return;
@@ -5343,7 +5364,7 @@ ${rows ? `<ul>${rows}</ul>` : '<p class="empty">工坊还空着——她还没�
           if (!work) { sendJson({ ok: false, error: '作品不存在' }, 404); return; }
           const type = work.kind === 'html' ? 'text/html; charset=utf-8'
             : work.kind === 'note' ? 'text/markdown; charset=utf-8' : 'text/plain; charset=utf-8';
-          res.writeHead(200, { 'content-type': type, 'x-content-type-options': 'nosniff' });
+          res.writeHead(200, { ...WORK_SANDBOX_HEADERS, 'content-type': type });
           res.end(work.content);
           return;
         }
@@ -5359,7 +5380,7 @@ ${rows ? `<ul>${rows}</ul>` : '<p class="empty">工坊还空着——她还没�
           let work = null;
           try { work = getLifeStore().readWork(id); } catch {}
           if (!work) { sendJson({ ok: false, error: '作品不存在' }, 404); return; }
-          res.writeHead(200, { 'content-type': workContentTypeV2(work.kind), 'x-content-type-options': 'nosniff', 'cache-control': 'no-store' });
+          res.writeHead(200, { ...WORK_SANDBOX_HEADERS, 'content-type': workContentTypeV2(work.kind) });
           res.end(work.content);
           return;
         }
@@ -6179,7 +6200,7 @@ ${rows ? `<ul>${rows}</ul>` : '<p class="empty">工坊还空着——她还没�
           // AI 通道的开关在 /api/socialV2/send-voice 里单独判定。
           // /api/send/voice 是 AI 工具入口：带 agent token 时一律按 agent 规则走，
           // 避免 AI 借用操作者通道绕过「只能发自己会话」的限制。
-          if (url.pathname === '/api/send/voice' && agentToken) {
+          if (agentToken || req.headers['x-agent-call'] !== undefined) {
             sendJson({
               ok: false,
               error: 'AI 请改用 /api/socialV2/send-voice（带 key + token）'
@@ -6463,6 +6484,7 @@ ${rows ? `<ul>${rows}</ul>` : '<p class="empty">工坊还空着——她还没�
           if (!key || !imageUrl) { sendJson({ ok: false, error: 'key 和 url 不能为空' }, 400); return; }
           if (req.headers['x-agent-token'] && !agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
           if (req.headers['x-agent-token'] && !v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return; }
+          if (req.headers['x-agent-token'] && !v2ToolEnabled('sendImage')) { sendJson({ ok: false, error: '工具未启用：qq_send_image' }, 403); return; }
           if (currentMode !== 'reserved2') { sendJson({ ok: false, error: '该接口仅 reserved2 模式可用' }, 403); return; }
           if (!req.headers['x-agent-token']) { sendJson({ ok: false, error: 'reserved2 模式发送必须携带 agent token' }, 403); return; }
           const keyMatch = /^(group|private):(\d+)$/.exec(key);
@@ -6544,6 +6566,7 @@ ${rows ? `<ul>${rows}</ul>` : '<p class="empty">工坊还空着——她还没�
           if (!Number.isInteger(faceId) || faceId < 0 || faceId > 524) { sendJson({ ok: false, error: 'faceId 必须是 0~524 的整数' }, 400); return; }
           if (req.headers['x-agent-token'] && !agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
           if (req.headers['x-agent-token'] && !v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return; }
+          if (req.headers['x-agent-token'] && !v2ToolEnabled('sendFace')) { sendJson({ ok: false, error: '工具未启用：qq_send_face' }, 403); return; }
           if (currentMode !== 'reserved2') { sendJson({ ok: false, error: '该接口仅 reserved2 模式可用' }, 403); return; }
           if (!req.headers['x-agent-token']) { sendJson({ ok: false, error: 'reserved2 模式发送必须携带 agent token' }, 403); return; }
           const keyMatch = /^(group|private):(\d+)$/.exec(key);
@@ -8028,57 +8051,68 @@ ${rows ? `<ul>${rows}</ul>` : '<p class="empty">工坊还空着——她还没�
       }
       process.exit(1);
     });
-    // ── 工坊 LAN 服务：手机（同一 Wi-Fi）直接打开她的作品 ────────────────
+    // ── 工坊 LAN 服务（默认关闭；仅显式配置 works.lanEnabled: true 时启用）──
     const lanPort = worksLanPort();
-    try {
-      const lanServer = http.createServer((req, res) => {
-        try {
-          const u = new URL(req.url || '/', 'http://works.local');
-          const tk = String(u.searchParams.get('k') || u.searchParams.get('token') || req.headers['x-console-token'] || '');
-          if (!tokenEq(tk, worksKeyGet())) {
-            res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' });
-            res.end('unauthorized');
-            return;
+    let lanServer = null;
+    if (cfg.works?.lanEnabled === true && port !== 0 && lanPort > 0) {
+      try {
+        lanServer = http.createServer((req, res) => {
+          try {
+            const u = new URL(req.url || '/', 'http://works.local');
+            const tk = String(u.searchParams.get('k') || u.searchParams.get('token') || req.headers['x-console-token'] || '');
+            if (!tokenEq(tk, worksKeyGet())) {
+              res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' });
+              res.end('unauthorized');
+              return;
+            }
+            if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); res.end(); return; }
+            const headers = { 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'cache-control': 'no-store' };
+            if (u.pathname === '/' || u.pathname === '/works') {
+              res.writeHead(200, { ...headers, 'content-type': 'text/html; charset=utf-8' });
+              res.end(renderWorksPageHtmlV2(`k=${encodeURIComponent(worksKeyGet())}`));
+              return;
+            }
+            if (u.pathname.startsWith('/w/')) {
+              const work = getLifeStore().readWork(decodeURIComponent(u.pathname.slice(3)));
+              if (!work) { res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }); res.end('not found'); return; }
+              res.writeHead(200, { ...WORK_SANDBOX_HEADERS, 'content-type': workContentTypeV2(work.kind) });
+              res.end(work.content);
+              return;
+            }
+            res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+            res.end('not found');
+          } catch (error) {
+            try { res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' }); res.end('error'); } catch { /* 响应已断就不管 */ }
           }
-          if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); res.end(); return; }
-          const headers = { 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'cache-control': 'no-store' };
-          if (u.pathname === '/' || u.pathname === '/works') {
-            res.writeHead(200, { ...headers, 'content-type': 'text/html; charset=utf-8' });
-            res.end(renderWorksPageHtmlV2(`k=${encodeURIComponent(worksKeyGet())}`));
-            return;
-          }
-          if (u.pathname.startsWith('/w/')) {
-            const work = getLifeStore().readWork(decodeURIComponent(u.pathname.slice(3)));
-            if (!work) { res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }); res.end('not found'); return; }
-            res.writeHead(200, { ...headers, 'content-type': workContentTypeV2(work.kind) });
-            res.end(work.content);
-            return;
-          }
-          res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
-          res.end('not found');
-        } catch (error) {
-          try { res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' }); res.end('error'); } catch { /* 响应已断就不管 */ }
-        }
-      });
-      lanServer.on('error', (error) => log(`工坊 LAN 服务错误（端口 ${lanPort}）: ${error?.message ?? error}`));
-      lanServer.listen(lanPort, '0.0.0.0', () => {
-        log(`工坊 LAN 已启动：http://${lanIpV4() || '本机IP'}:${lanPort}/works?k=*** （手机同一 Wi-Fi 可打开）`);
-      });
-    } catch (error) {
-      log(`工坊 LAN 服务创建失败: ${error?.message ?? error}`);
+        });
+        lanServer.on('error', (error) => log(`工坊 LAN 服务错误（端口 ${lanPort}）: ${error?.message ?? error}`));
+        lanServer.listen(lanPort, '0.0.0.0', () => {
+          log(`工坊 LAN 已启动：http://${lanIpV4() || '本机IP'}:${lanPort}/works?k=*** （手机同一 Wi-Fi 可打开）`);
+        });
+        lanServer.unref?.();
+      } catch (error) {
+        log(`工坊 LAN 服务创建失败: ${error?.message ?? error}`);
+      }
     }
 
-    // ── 工坊新作品 → 直接以文件形式发到他 QQ ─────────────────────────────
-    // 不发链接：QQ 对聊天里贴链接有风控风险；而且他要的是"手机上能玩"，
-    // 收到原文件点开更直接（html 文件手机上用浏览器打开即可）。
-    const ownerQQV2 = String(cfg.ownerQQ ?? '');
+    // ── 工坊新作品 → 直接以文件形式发到主人 QQ ───────────────────────────
+    const ownerQQV2 = String(cfg.ownerQQ ?? '').trim();
     const worksSeen = new Set();
     let worksSeenReady = false;
     const notifyNewWork = (row) => {
+      if (!/^[1-9]\d{4,14}$/.test(ownerQQV2)) return;
       void (async () => {
         try {
           const abs = getLifeStore().workPath(row.id);
           if (!abs) { log(`工坊新作品「${row.title}」文件找不到，跳过发送`); return; }
+          const work = getLifeStore().readWork(row.id);
+          const contentText = String(work?.content ?? '');
+          const titleText = String(row.title ?? '');
+          const hasKnownToken = knownAgentTokenList().some((tk) => contentText.includes(tk) || titleText.includes(tk));
+          if (hasKnownToken || SENSITIVE_RE.test(titleText) || SENSITIVE_RE.test(contentText)) {
+            log(`⛔ 工坊新作品「${row.title}」命中出站敏感审计，已阻止上传至 QQ`);
+            return;
+          }
           const ext = path.extname(abs) || '.txt';
           const safeTitle = String(row.title || '作品').replace(/[\\/:*?"<>|]/g, '_').slice(0, 40);
           const fileName = `${safeTitle}${ext}`;
@@ -8087,7 +8121,7 @@ ${rows ? `<ul>${rows}</ul>` : '<p class="empty">工坊还空着——她还没�
             file: abs,
             name: fileName,
           }, { timeoutMs: 60000 });
-          log(`工坊新作品「${row.title}」已作为文件发给他（${fileName}）`);
+          log(`工坊新作品「${row.title}」已作为文件发送（${fileName}）`);
         } catch (error) {
           log(`工坊新作品发送失败（${row.title}）: ${error?.message ?? error}`);
         }
@@ -8100,13 +8134,18 @@ ${rows ? `<ul>${rows}</ul>` : '<p class="empty">工坊还空着——她还没�
       for (const w of list) {
         if (worksSeen.has(w.id)) continue;
         worksSeen.add(w.id);
-        if (w.hidden) { log(`工坊新作品：「${w.title}」（${w.kind}）她藏起来了，不自动发`); continue; }
+        if (w.hidden) { log(`工坊新作品：「${w.title}」（${w.kind}）已隐藏，不自动发`); continue; }
         log(`工坊新作品：「${w.title}」（${w.kind}）`);
         notifyNewWork(w);
       }
     };
     scanWorksV2();
-    setInterval(scanWorksV2, 10000).unref?.();
+    const worksTimer = setInterval(scanWorksV2, 10000);
+    worksTimer.unref?.();
+    server.on('close', () => {
+      clearInterval(worksTimer);
+      try { lanServer?.close?.(); } catch {}
+    });
     return server;
   }
 
@@ -10522,8 +10561,8 @@ ${rows ? `<ul>${rows}</ul>` : '<p class="empty">工坊还空着——她还没�
 
   // ── 早安/晚安定点提示（静默投递，发不发她自己定；参数在 config.json 的 dailyRoutine 段） ──
   let dailyRoutine = null;
-  // 每周一次的「课表周次核对」。课表按周次变化（按周次起止变化），
-  // 而她的记忆是静态快照 —— 不每周提醒她核对一次，她就会照旧记忆继续答错。
+  // 每周一次的「周次日程核对」。周期性日程可能按周次变化，
+  // 长期记忆是静态快照——每周提醒核对一次可避免继续引用过期条目。
   let weeklySchedule = null;
   function startWeeklySchedule() {
     try {
@@ -10716,8 +10755,7 @@ ${rows ? `<ul>${rows}</ul>` : '<p class="empty">工坊还空着——她还没�
     const cutoff = now - lookbackMs;
     // 补课范围：默认补**全部白名单会话**（主人私聊 + 访客私聊/群都补），
     // 只有显式 catchUp.ownerOnly=true 才退回「只补主人」。
-    // 2026-10-26 实况：ownerOnly=true 时访客（<访客QQ>）在桥接重启期间发的
-    // "hello" + 一张图完全没被补看，她那边像从来没收到过人。
+    // 若仅补主人，访客在桥接重启期间发的消息会被跳过。
     const ownerOnly = cu.ownerOnly === true;
     let privates = Array.isArray(cfg.allow?.private) ? cfg.allow.private : [];
     if (ownerOnly) privates = privates.filter((qq) => String(qq) === String(cfg.ownerQQ ?? ''));
@@ -11874,14 +11912,8 @@ ${rows ? `<ul>${rows}</ul>` : '<p class="empty">工坊还空着——她还没�
       const isOwnerPrivate = String(key) === `private:${String(cfg.ownerQQ ?? '')}`;
       if (isOwnerPrivate) {
         // maxChars 放宽到 1600：备忘段 + 分层记忆（按话题检索）都在这块里。
-        // focusText = 最近 8 条消息，喂给分层记忆做「相关往事」检索。
         // focusText = 最近 8 条消息 + **当前星期几**，喂给分层记忆做「相关往事」检索。
-        //
-        // 为什么要把星期几拼进去（2026-11-04）：他的课表是**按星期几**记的
-        // （「周三课表…」「周五课表…」）。他问「今天有什么课」时，最近消息里
-        // 只有"今天"两个字，检索按字面词打分根本定位不到周三 —— 实测命中
-        // 周一/周二/周五，周三反而没进去，她于是答错。补上"今天星期几"之后，
-        // 「今天」就能对上「周三课表」那一条。
+        // 拼入当前星期几后，用户问「今天有什么安排」时按字面词打分也能命中对应星期条目。
         const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
         const nowDate = new Date();
         const weekdayBit = `今天${weekdays[nowDate.getDay()]}（${nowDate.getMonth() + 1}月${nowDate.getDate()}日）`;
@@ -13661,11 +13693,9 @@ ${rows ? `<ul>${rows}</ul>` : '<p class="empty">工坊还空着——她还没�
             const key = reverse.get(frame.sessionId);
             if (!key) continue;
             if (!isCurrentSession(key, frame.sessionId)) { await cancelPendingEntry({ ...frame, kind: 'question' }); continue; }
-            // 二代仿真：二代仿真模式下——提问通道一律由桥接自动闭环，绝不转成
-            // QQ 上的「❓ agent 需要你回答」。（2026-10-25 23:43 事故的出口：静默投递
-            // 缺会话 key，她调 ask_user_question，系统困惑被转给了主人。）
+            // 二代仿真：提问通道一律由桥接自动闭环，绝不转成 QQ 上的「❓ agent 需要你回答」。
             if (currentMode === 'reserved2') {
-              const canned = '（系统自动回复：这条提问不会转给任何人，也不需要谁回答。请按当前角色设定继续就好；系统或工具出了问题，记下来下次再处理，别把系统问题抛给主人。）';
+              const canned = '（系统自动回复：这条提问不会转给任何人，也不需要谁回答。请按当前角色设定继续就好；系统或工具出了问题，记下来下次再处理，不要把系统问题抛给用户。）';
               try {
                 await api.respond({
                   clientId: frame.clientId,
@@ -14017,14 +14047,16 @@ process.on('SIGINT', () => {
   log('退出中…');
   shuttingDown = true;
   try { activeBot?.close?.(1000, 'sigint'); } catch {}
-  saveState();
+  try { saveState(); } catch {}
+  try { saveSocialV2State(); } catch {}
   releaseLock();
   process.exit(0);
 });
 process.on('SIGTERM', () => {
   shuttingDown = true;
   try { activeBot?.close?.(1000, 'sigterm'); } catch {}
-  saveState();
+  try { saveState(); } catch {}
+  try { saveSocialV2State(); } catch {}
   releaseLock();
   process.exit(0);
 });

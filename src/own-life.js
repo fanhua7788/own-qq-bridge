@@ -99,7 +99,13 @@ export function createOwnLife(opts) {
     if (!statePath) return;
     try {
       fs.mkdirSync(path.dirname(statePath), { recursive: true });
-      fs.writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf8');
+      const tmp = `${statePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const body = JSON.stringify(state, null, 2);
+      fs.writeFileSync(tmp, body, 'utf8');
+      try { fs.renameSync(tmp, statePath); } catch {
+        fs.writeFileSync(statePath, body, 'utf8');
+        try { fs.unlinkSync(tmp); } catch {}
+      }
     } catch (e) {
       log('状态写不进去（忽略）:', e?.message ?? e);
     }
@@ -112,13 +118,16 @@ export function createOwnLife(opts) {
   }
 
   function pastMidnightSlot(now) {
-    const [mh, mm] = String(midnightAt).split(':').map(Number);
+    const parts = String(midnightAt).split(':');
+    const mh = parts[0] !== '' && parts[0] != null ? Number(parts[0]) : NaN;
+    const mm = parts[1] !== '' && parts[1] != null ? Number(parts[1]) : NaN;
     const d = new Date(now);
-    const slot = new Date(d.getFullYear(), d.getMonth(), d.getDate(), mh || 23, mm || 30, 0, 0).getTime();
+    const slot = new Date(d.getFullYear(), d.getMonth(), d.getDate(), Number.isFinite(mh) ? mh : 23, Number.isFinite(mm) ? mm : 30, 0, 0).getTime();
     return now >= slot;
   }
 
   let timer = null;
+  let startupTimer = null;
   let busy = false;
 
   async function fire(kind, nowTs = Date.now()) {
@@ -187,19 +196,23 @@ export function createOwnLife(opts) {
 
   function start() {
     if (timer) return;
-    timer = setInterval(() => { tick().catch(() => {}); }, 60 * 1000).unref?.() ?? setInterval(() => { tick().catch(() => {}); }, 60 * 1000);
+    timer = setInterval(() => { tick().catch(() => {}); }, 60 * 1000);
+    timer.unref?.();
     const j = Math.max(0, Math.min(0.9, Number(jitterRatio) || 0));
     const span = j
       ? `每 ${(intervalMs / HOUR).toFixed(1)}h 一次（±${Math.round(j * 100)}%，实际 ${((intervalMs * (1 - j)) / HOUR).toFixed(1)}~${((intervalMs * (1 + j)) / HOUR).toFixed(1)}h）`
       : `每 ${(intervalMs / HOUR).toFixed(1)}h 一次（固定）`;
     log(`已武装 · ${span} · 安静时段 ${quiet[0]}:00–${quiet[1]}:00 · 半夜 ${midnightAt} · 每天最多 ${maxPerDay} 次`);
     // 启动后 90 秒先看一眼（别和开机时的会话创建抢）
-    setTimeout(() => { tick().catch(() => {}); }, 90 * 1000).unref?.();
+    startupTimer = setTimeout(() => { startupTimer = null; tick().catch(() => {}); }, 90 * 1000);
+    startupTimer.unref?.();
   }
 
   function stop() {
     if (timer) clearInterval(timer);
+    if (startupTimer) clearTimeout(startupTimer);
     timer = null;
+    startupTimer = null;
     log('已停止');
   }
 

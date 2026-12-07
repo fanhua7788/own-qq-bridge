@@ -14,11 +14,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { isInvalidRequestError, pickForkSeq, shouldAttemptRepair } from '../src/session-repair.js';
 
-// 真实数据（session-example 的 turnOutline 片段，2026-11-07 17:39 出事那次）
+// 故障样例（turnOutline 片段）
 const REAL_TURNS = [
   { turn: 64, seq: 1304, response: '17 字回复' },
   { turn: 65, seq: 1325, response: '9 字回复' },
-  { turn: 66, seq: 1340, response: '正常回复' },
+  { turn: 66, seq: 1340, response: '正常回复内容。' },
   { turn: 67, seq: 1355, response: '' },
   { turn: 68, seq: 1369, response: '' },
   { turn: 69, seq: 1377, response: '' },
@@ -26,11 +26,11 @@ const REAL_TURNS = [
 
 // ══════════════════════════ fork 点计算 ══════════════════════════
 
-test('pickForkSeq：真实故障数据 → 切在 turn 67 之前（atSeq=1354）', () => {
+test('pickForkSeq：故障样例 → 切在 turn 67 之前（atSeq=1354）', () => {
   const r = pickForkSeq(REAL_TURNS);
   assert.ok(r, '应该给出 fork 点');
   assert.equal(r.atSeq, 1354, 'turn67.seq(1355) - 1');
-  assert.equal(r.lastGoodTurn, 66, '应保住 turn 66「正常回复」');
+  assert.equal(r.lastGoodTurn, 66, '应保住最后一个正常回合 turn 66');
   assert.equal(r.droppedTurns, 3, '切掉 turn 67/68/69 三个坏回合');
 });
 

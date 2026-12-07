@@ -17,7 +17,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -50,22 +50,39 @@ function importedBindings(source) {
   return out;
 }
 
-/** 沙箱 context 里出现的所有键名（粗略但足够：`键: 值` 与 `...spread` 都算） */
-function contextKeys(sandboxSource) {
+/** 沙箱 context 里出现的所有键名（解析显式键、inline 键、以及 `...mod` 展开的真实导出） */
+async function contextKeys(sandboxPath, sandboxSource) {
   const keys = new Set();
-  // 形如 `  name,` / `  name: value,` / `  ...spread,`
-  for (const m of sandboxSource.matchAll(/^\s{2,}([A-Za-z_$][\w$]*)\s*[,:]/gm)) keys.add(m[1]);
-  for (const m of sandboxSource.matchAll(/^\s{2,}\.\.\.([A-Za-z_$][\w$]*)\s*,/gm)) keys.add(`...${m[1]}`);
+  const spreads = new Set();
+  // 收集多行/单行键名（含同一行里多个逗号分隔的简写键 `a, b, c,` 和 `k: v,`）
+  for (const line of sandboxSource.split(/\r?\n/)) {
+    const trimmed = line.replace(/\/\/.*$/, '').trim();
+    if (!trimmed || trimmed.startsWith('/*') || trimmed.startsWith('*')) continue;
+    for (const m of trimmed.matchAll(/(?:^|,|\{)\s*([A-Za-z_$][\w$]*)\s*(?=[,:}])/g)) keys.add(m[1]);
+  }
+  for (const m of sandboxSource.matchAll(/\.\.\.([A-Za-z_$][\w$]*)/g)) spreads.add(m[1]);
+  // 把 `import * as alias from '<spec>'` 且被 `...alias` 展开的模块真实导入，合并其所有导出名
+  const namespaceImports = new Map();
+  for (const m of sandboxSource.matchAll(/^import\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s+['"]([^'"]+)['"];?\s*$/gm)) {
+    namespaceImports.set(m[1], m[2]);
+  }
+  const sandboxDir = path.dirname(sandboxPath);
+  for (const alias of spreads) {
+    const spec = namespaceImports.get(alias);
+    if (!spec || (!spec.startsWith('./') && !spec.startsWith('../'))) continue;
+    const modPath = path.resolve(sandboxDir, spec);
+    const mod = await import(pathToFileURL(modPath).href);
+    for (const k of Object.keys(mod)) keys.add(k);
+  }
   return keys;
 }
 
-test('每个 vm 沙箱都注入了目标模块的全部具名 import（少一个就是加载期崩）', () => {
+test('每个 vm 沙箱都注入了目标模块的全部具名 import（少一个就是加载期崩）', async () => {
   for (const { label, target, sandbox } of SANDBOXES) {
     const targetSrc = fs.readFileSync(path.join(root, target), 'utf8');
-    const sandboxSrc = fs.readFileSync(path.join(root, sandbox), 'utf8');
-    const keys = contextKeys(sandboxSrc);
-    // spread 进来的整模块（`...qqFaceNames` 之类）视为覆盖：无法静态判断，跳过
-    const hasSpread = [...keys].some((k) => k.startsWith('...'));
+    const sandboxAbs = path.join(root, sandbox);
+    const sandboxSrc = fs.readFileSync(sandboxAbs, 'utf8');
+    const keys = await contextKeys(sandboxAbs, sandboxSrc);
 
     const missing = [];
     for (const { from, names } of importedBindings(targetSrc)) {
@@ -73,8 +90,6 @@ test('每个 vm 沙箱都注入了目标模块的全部具名 import（少一个
       if (!from.startsWith('./') && !from.startsWith('../')) continue;
       for (const n of names) {
         if (keys.has(n)) continue;
-        // 同一行里可能有 `...xxx` 把整个模块摊开；这种情况下无法静态确认，不误报
-        if (hasSpread) continue;
         missing.push(`${n} (from ${from})`);
       }
     }

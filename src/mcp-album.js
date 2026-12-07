@@ -8,15 +8,16 @@
 //   · 落盘目录写死 data/相册（可用 config.json 的 albumDir 或 QQ_ALBUM_DIR 覆盖，
 //     只接受仓库内相对路径）；
 //   · 只能存**图片**（按文件头判定 PNG/JPEG/GIF/WebP），单张 ≤ 8MB；
-//   · 从本机搬文件只允许配好的来源目录（默认 <仓库>/data/相册 与 ~/Pictures）；
-//   · 从 URL 存图拒绝内网/本机地址（防 SSRF）。
+//   · 从本机搬文件只允许配好的来源目录（默认仅 <仓库>/data/相册 与 <仓库>/data，
+//     如需允许其他目录请显式配置 config.json 的 albumSourceDirs 或 QQ_ALBUM_SOURCE_DIRS）；
+//   · 从 URL 存图走 safe-fetch（DNS 校验 + IP 绑定 + 重定向校验 + 大小上限，防 SSRF）。
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { safeFetchBuffer } from './safe-fetch.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -33,23 +34,51 @@ function loadConfig() {
 
 const cfg = loadConfig();
 
+function isSubPath(baseDir, candidate) {
+  const rel = path.relative(baseDir, candidate);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function realContains(baseDir, targetPath) {
+  try {
+    const realBase = fs.realpathSync(baseDir);
+    const realTarget = fs.realpathSync(targetPath);
+    if (process.platform === 'win32') {
+      const b = realBase.toLowerCase();
+      const t = realTarget.toLowerCase();
+      return t === b || t.startsWith(b + path.sep);
+    }
+    return isSubPath(realBase, realTarget);
+  } catch {
+    return false;
+  }
+}
+
+function displayRelPath(absPath) {
+  const rel = path.relative(ROOT, absPath);
+  if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) return rel.split(path.sep).join('/');
+  return path.basename(absPath);
+}
+
 const ALBUM_DIR = (() => {
   const fromEnv = String(process.env.QQ_ALBUM_DIR ?? '').trim();
   if (fromEnv) return path.resolve(fromEnv);
   const fromCfg = String(cfg.albumDir ?? '').trim();
-  const rel = fromCfg && !path.isAbsolute(fromCfg) && !fromCfg.includes('..') ? fromCfg : path.join('data', '相册');
-  return path.resolve(ROOT, rel);
+  if (fromCfg) {
+    const candidate = path.resolve(ROOT, fromCfg);
+    if (isSubPath(ROOT, candidate)) return candidate;
+  }
+  return path.resolve(ROOT, 'data', '相册');
 })();
 
-// 允许主动「搬进相册」的本机目录（从聊天/相册目录复制也走这里）
-// 优先 QQ_ALBUM_SOURCE_DIRS，其次 config.json 的 albumSourceDirs（字符串或数组），最后是默认三处
+// 允许主动「搬进相册」的本机目录（默认仅仓库内 data/相册 与 data，不默认暴露 ~/Pictures）
 const SOURCE_DIRS = (() => {
   const fromEnv = String(process.env.QQ_ALBUM_SOURCE_DIRS ?? '').trim();
   const fromCfg = cfg.albumSourceDirs;
   const cfgList = Array.isArray(fromCfg) ? fromCfg : String(fromCfg ?? '').split(';');
   const rawList = fromEnv ? fromEnv.split(';') : cfgList;
   const list = rawList.map((s) => String(s ?? '').trim()).filter(Boolean);
-  const dirs = list.length ? list : [ALBUM_DIR, path.join(os.homedir(), 'Pictures'), path.join(ROOT, 'data')];
+  const dirs = list.length ? list : [ALBUM_DIR, path.join(ROOT, 'data')];
   return dirs.map((d) => path.resolve(ROOT, d));
 })();
 
@@ -63,7 +92,7 @@ const indexPath = () => path.join(ALBUM_DIR, 'index.jsonl');
 
 function readIndex() {
   let raw = '';
-  try { raw = fs.readFileSync(indexPath(), 'utf8'); } catch { return []; }
+  try { raw = fs.readFileSync(indexPath(), 'utf8').replace(/^\uFEFF/, ''); } catch { return []; }
   const rows = [];
   for (const line of raw.split('\n')) {
     const s = line.trim();
@@ -117,42 +146,22 @@ function saveBuffer(buf, { note = '', source = 'unknown' } = {}) {
   return { row, abs, count: readIndex().length };
 }
 
-// ── 网络取图（拒绝内网/本机） ────────────────────────────────────────────
-function isPrivateHost(hostname) {
-  const h = String(hostname ?? '').toLowerCase();
-  if (!h) return true;
-  if (h === 'localhost' || h.endsWith('.localhost') || h === '::1') return true;
-  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (m) {
-    const [a, b] = [Number(m[1]), Number(m[2])];
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    return false;
-  }
-  if (h.startsWith('[') || h.includes(':')) return true; // IPv6 一律不收
-  return false;
+// ── 网络取图（复用 safe-fetch，防 SSRF / DNS rebinding / OOM） ───────────
+async function fetchImageUrl(rawUrl) {
+  const res = await safeFetchBuffer(String(rawUrl ?? '').trim(), MAX_BYTES);
+  return res.buffer;
 }
 
-async function fetchImageUrl(rawUrl) {
-  let url;
-  try { url = new URL(String(rawUrl ?? '').trim()); } catch { throw new Error('URL 格式不对'); }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('只收 http/https 图片链接');
-  for (let hop = 0; hop < 3; hop++) {
-    if (isPrivateHost(url.hostname)) throw new Error(`不存内网/本机地址的图：${url.hostname}`);
-    const res = await fetch(url, { redirect: 'manual' });
-    if (res.status >= 300 && res.status < 400) {
-      const loc = res.headers.get('location');
-      if (!loc) throw new Error('重定向没给地址');
-      url = new URL(loc, url);
-      continue;
-    }
-    if (!res.ok) throw new Error(`下载失败：HTTP ${res.status}`);
-    const buf = Buffer.from(await res.arrayBuffer());
-    return buf;
-  }
-  throw new Error('重定向太多次');
+function isKeyAllowed(key) {
+  const m = /^(group|private):(\d+)$/.exec(String(key ?? '').trim());
+  if (!m) return false;
+  const kind = m[1];
+  const id = m[2];
+  const deny = (kind === 'group' ? cfg.deny?.groups : cfg.deny?.private) ?? [];
+  if (deny.some((x) => String(x) === id)) return false;
+  const allow = (kind === 'group' ? cfg.allow?.groups : cfg.allow?.private) ?? [];
+  if (!allow.length) return cfg.allowAllWhenEmpty === true;
+  return allow.some((x) => String(x) === id);
 }
 
 // ── OneBot：从聊天消息里取图 ─────────────────────────────────────────────
@@ -162,6 +171,7 @@ async function onebot(action, payload) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ONE_BOT_TOKEN}` },
     body: JSON.stringify(payload ?? {}),
+    signal: AbortSignal.timeout(15000),
   });
   const text = await res.text();
   let data = null;
@@ -182,6 +192,8 @@ function base64Of(value) {
   try { return Buffer.from(m[1], 'base64'); } catch { return null; }
 }
 
+const SNOWLUMA_HOME = String(cfg.snowluma?.homeDir ?? '').trim() ? path.resolve(String(cfg.snowluma.homeDir).trim()) : '';
+
 async function imageFromSegment(seg) {
   const data = seg?.data ?? {};
   const file = String(data.file ?? data.path ?? '');
@@ -192,7 +204,10 @@ async function imageFromSegment(seg) {
       if (info && typeof info === 'object') {
         const b64 = base64Of(info.file) || base64Of(info.base64) || base64Of(info.data);
         if (b64) return b64;
-        if (typeof info.file === 'string' && fs.existsSync(info.file)) return fs.readFileSync(info.file);
+        if (typeof info.file === 'string' && SNOWLUMA_HOME && realContains(SNOWLUMA_HOME, info.file)) {
+          const st = fs.statSync(info.file);
+          if (st.isFile() && st.size <= MAX_BYTES) return fs.readFileSync(info.file);
+        }
         if (typeof info.url === 'string' && /^https?:\/\//i.test(info.url)) return await fetchImageUrl(info.url);
       }
     } catch { /* 落到 URL 兜底 */ }
@@ -219,9 +234,26 @@ server.tool(
   },
   async ({ key, messageId, note }) => {
     try {
+      if (!isKeyAllowed(key)) return fail('该会话不在允许的白名单范围内');
       const blocked = checkRate();
       if (blocked) return fail(blocked);
       const msg = await onebot('get_msg', { message_id: messageId });
+      const m = /^(group|private):(\d+)$/.exec(String(key).trim());
+      if (m) {
+        const expectedKind = m[1];
+        const expectedId = m[2];
+        const msgType = String(msg?.message_type ?? '');
+        if (msgType && msgType !== expectedKind) return fail('该消息不属于指定会话');
+        if (expectedKind === 'group' && msg?.group_id != null && String(msg.group_id) !== expectedId) {
+          return fail('该消息不属于指定群聊');
+        }
+        if (expectedKind === 'private') {
+          const peerId = msg?.peer_id ?? msg?.target_id ?? msg?.user_id ?? msg?.sender?.user_id;
+          if (peerId != null && String(peerId) !== expectedId && String(msg?.user_id ?? '') !== expectedId) {
+            return fail('该消息不属于指定私聊');
+          }
+        }
+      }
       const segs = imageSegments(msg?.message);
       if (!segs.length) return fail('这条消息里没有图');
       const buf = await imageFromSegment(segs[0]);
@@ -256,23 +288,25 @@ server.tool(
 
 server.tool(
   'qq_album_save_from_file',
-  '从本机允许的目录里搬一张图进你自己的相册（默认只允许相册目录、你的 Pictures 和桥接的 data 目录）。',
+  '从本机允许的目录里搬一张图进你自己的相册（默认仅允许相册目录与桥接 data 目录）。',
   {
-    path: z.string().describe('图片在本机的路径'),
-    note: z.string().optional().describe('一句理由，最多 60 字，例如「他相册里那张」'),
+    path: z.string().describe('图片的相对或允许目录内路径'),
+    note: z.string().optional().describe('一句理由，最多 60 字'),
   },
   async ({ path: srcPath, note }) => {
     try {
       const blocked = checkRate();
       if (blocked) return fail(blocked);
-      const abs = path.resolve(String(srcPath ?? '').trim());
-      const allowed = SOURCE_DIRS.some((d) => abs === d || abs.startsWith(d + path.sep));
-      if (!allowed) return fail(`这个路径不在允许的范围里。允许：${SOURCE_DIRS.join(' , ')}`);
+      const rawInput = String(srcPath ?? '').trim();
+      const abs = path.isAbsolute(rawInput) ? path.resolve(rawInput) : path.resolve(ROOT, rawInput);
       if (!fs.existsSync(abs)) return fail('文件不存在');
+      const allowed = SOURCE_DIRS.some((d) => realContains(d, abs));
+      if (!allowed) return fail('该路径不在允许的相册来源目录内');
       const stat = fs.statSync(abs);
+      if (!stat.isFile()) return fail('目标不是普通文件');
       if (stat.size > MAX_BYTES) return fail(`图片太大（${(stat.size / 1048576).toFixed(1)}MB > 8MB）`);
       const buf = fs.readFileSync(abs);
-      const { row, count } = saveBuffer(buf, { note, source: `file:${abs}` });
+      const { row, count } = saveBuffer(buf, { note, source: `file:${displayRelPath(abs)}` });
       return okText(`存进相册了 ✓ ${row.file}${row.note ? `（${row.note}）` : ''}\n现在一共 ${count} 张。`);
     } catch (e) {
       return fail(`没存成：${e?.message ?? e}`);
@@ -289,30 +323,34 @@ function listImages(dir, { depth = 2, limit = 80 } = {}) {
     for (const ent of entries) {
       if (out.length >= limit) return;
       if (ent.name.startsWith('.')) continue;
+      if (ent.isSymbolicLink()) continue;
       const abs = path.join(d, ent.name);
       if (ent.isDirectory()) { walk(abs, level + 1); continue; }
       if (!/\.(png|jpe?g|gif|webp)$/i.test(ent.name)) continue;
+      if (!realContains(dir, abs)) continue;
       let size = 0; let mtime = 0;
       try { const st = fs.statSync(abs); size = st.size; mtime = st.mtimeMs; } catch { continue; }
-      out.push({ abs, name: ent.name, size, mtime });
+      out.push({ abs, display: displayRelPath(abs), name: ent.name, size, mtime });
     }
   };
   walk(dir, 0);
   return out;
 }
 
-function assertAllowed(absPath) {
-  const abs = path.resolve(String(absPath ?? '').trim());
-  const allowed = [ALBUM_DIR, ...SOURCE_DIRS].some((d) => abs === d || abs.startsWith(d + path.sep));
-  if (!allowed) throw new Error(`这个路径不在允许的范围里。允许：${[ALBUM_DIR, ...SOURCE_DIRS].join(' , ')}`);
-  return abs;
+function assertAllowed(inputPath) {
+  const raw = String(inputPath ?? '').trim();
+  const abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(ROOT, raw);
+  if (!fs.existsSync(abs)) throw new Error('目标路径不存在');
+  const allowed = [ALBUM_DIR, ...SOURCE_DIRS].some((d) => realContains(d, abs));
+  if (!allowed) throw new Error('该路径不在允许的目录范围内');
+  return fs.realpathSync(abs);
 }
 
 server.tool(
   'qq_album_browse',
-  '翻他电脑上允许你看的图：你的相册、他的 Pictures、桥接 data 目录。只列图片文件名和日期（图片多的话最多 80 张）。看到喜欢的先用 qq_album_view 看一眼，再决定要不要存进自己相册。',
+  '翻看允许目录里的图片（默认仅相册目录与桥接 data 目录）。只列图片文件名和日期（最多 80 张）。看到喜欢的先用 qq_album_view 看一眼，再决定要不要存进自己相册。',
   {
-    dir: z.string().optional().describe('想翻哪个目录；可不填（默认你的相册 + 他的 Pictures）'),
+    dir: z.string().optional().describe('想翻哪个目录；可不填（默认允许目录）'),
     n: z.number().optional().describe('最多列几张，默认 40，最多 80'),
   },
   async ({ dir, n }) => {
@@ -328,7 +366,7 @@ server.tool(
       const lines = rows.map((r, i) => {
         const dt = new Date(r.mtime);
         const when = `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
-        return `${i + 1}. ${r.abs}  (${when}, ${(r.size / 1024).toFixed(0)}KB)`;
+        return `${i + 1}. ${r.display}  (${when}, ${(r.size / 1024).toFixed(0)}KB)`;
       });
       return okText(`能看的图（${rows.length} 张）：\n${lines.join('\n')}\n\n看中了就用 qq_album_view(path) 看一眼，再 qq_album_save_from_file 存进相册。`);
     } catch (e) {
@@ -373,7 +411,7 @@ server.tool(
   async ({ n }) => {
     try {
       const all = readIndex();
-      if (!all.length) return okText(`相册还是空的（目录：${ALBUM_DIR}）`);
+      if (!all.length) return okText('相册还是空的');
       const limit = Math.min(50, Math.max(1, Math.round(Number(n) || 10)));
       const rows = all.slice(-limit);
       const lines = rows.map((r, i) => {
@@ -381,7 +419,7 @@ server.tool(
         const when = `${d.getMonth() + 1}-${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
         return `${i + 1}. ${r.file} · ${when}${r.note ? ` · ${r.note}` : ''}`;
       });
-      return okText(`你的相册（共 ${all.length} 张，下面是最近 ${rows.length} 张）：\n${lines.join('\n')}\n目录：${ALBUM_DIR}`);
+      return okText(`你的相册（共 ${all.length} 张，下面是最近 ${rows.length} 张）：\n${lines.join('\n')}`);
     } catch (e) {
       return fail(`打不开相册：${e?.message ?? e}`);
     }

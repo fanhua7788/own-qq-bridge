@@ -1,12 +1,9 @@
 // 小黄脸（face 段）可读性回归。
 //
-// 2026-10-27 真实事故：用户发送 /流泪 表情，桥接只给模型
-// 「[表情5]」——她读不懂，回了一句「示例消息」。
-//
 // 两个独立的毛病，各自钉住：
-//   ① 名字问题：face 段只输出数字 id（[表情5]），模型无从推断含义；
+//   ① 名字问题：face 段只输出数字 id（[表情5]），模型无从推断含义（如把 /流泪 误解成得意）；
 //   ② 图片问题：fetch_face_entity 返回的 url 是 **zip 包**，直接喂给
-//      acceptImageBuffer 会被拒（sniffImage 返回 null），所以她连表情长什么样都看不到。
+//      acceptImageBuffer 会被拒（sniffImage 返回 null），所以模型看不到表情图片。
 import assert from 'node:assert/strict';
 import zlib from 'node:zlib';
 import { test } from 'node:test';
@@ -54,7 +51,7 @@ test('旧存档里的「[表情5]」也能就地翻成名字（回顾/查历史�
   // 真实案例：state/social-v2.json 里 seq132 至今写着「[表情5]」
   assert.equal(upgradeFacePlaceholders('[表情5]'), '[表情:流泪]');
   assert.equal(upgradeFacePlaceholders('[表情#5]'), '[表情:流泪]');
-  assert.equal(upgradeFacePlaceholders('今天好累[表情5]还挺得意'), '今天好累[表情:流泪]还挺得意');
+  assert.equal(upgradeFacePlaceholders('今天好累[表情5]'), '今天好累[表情:流泪]');
   // 已经是好文本的不能动
   assert.equal(upgradeFacePlaceholders('[表情:给你糖吃]'), '[表情:给你糖吃]');
   assert.equal(upgradeFacePlaceholders('普通文字'), '普通文字');

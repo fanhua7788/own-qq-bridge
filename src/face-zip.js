@@ -64,7 +64,7 @@ export function firstPngFromZip(buf) {
     try {
       const comp = buf.slice(start, end);
       if (method === 0) data = comp;
-      else if (method === 8) data = zlib.inflateRawSync(comp);
+      else if (method === 8) data = zlib.inflateRawSync(comp, { maxOutputLength: 10 * 1024 * 1024 });
       else continue;
     } catch {
       continue; // 坏条目跳过，别让整条消息的图片路径崩掉

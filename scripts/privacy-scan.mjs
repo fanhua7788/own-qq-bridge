@@ -36,8 +36,8 @@ const DEFAULT_RULES = {
     // 真实凭据是**高熵**的；`dea3ce8c408a...` 这种 40 位全 hex 是 git commit SHA，
     // 报它属于纯粹的噪音（会让整个扫描被无视）。所以只报"含非 hex 字符的长串"。
     { name: '疑似令牌/密钥（高熵串）', pattern: '(?<![0-9a-zA-Z])[0-9a-zA-Z_-]{32,}(?![0-9a-zA-Z])', flags: '', requireNonHex: true },
-    // 凭据赋值：**空值/占位符不算**（`accessToken: ''` 是模板常态，报它只会制造噪音）。
-    { name: '疑似凭据赋值（有实际值）', pattern: '(?:access[_-]?token|api[_-]?key|password|passwd|secret)["\']?\\s*[:=]\\s*["\']?[A-Za-z0-9_\\-./+=]{12,}', flags: 'i' },
+    // 凭据赋值：只认带引号的实际字面量（排除 `const secret = readSecret()` 等代码表达式与空占位符）。
+    { name: '疑似凭据赋值（有实际值）', pattern: '(?:access[_-]?token|api[_-]?key|password|passwd|secret)["\']?\\s*[:=]\\s*["\'][A-Za-z0-9_\\-./+=]{12,}["\']', flags: 'i' },
     { name: '私钥头', pattern: '-----BEGIN [A-Z ]*PRIVATE KEY-----', flags: '' },
     { name: '带凭据的 URL', pattern: 'https?://[^/\\s:@]+:[^/\\s:@]+@', flags: 'i' },
   ],
@@ -51,18 +51,8 @@ const DEFAULT_RULES = {
     'scripts/test-', 'scripts/console-ui-', 'scripts/fixtures/', 'scripts/audit-bridge-harness.mjs',
     'scripts/check-onebot-status.mjs', 'scripts/send-test-group.mjs', 'scripts/send-voice.mjs',
     'scripts/setup-dsh.mjs', 'scripts/patch-', 'scripts/verify-', 'scripts/probe-',
-    // ── 以下三项来自一次独立复核：在**全新克隆**里扫描会报 15 条命中，全部是误报，
-    //    但它们此前只写在本地 privacy-rules.json（不入库）里，所以对外部验证者而言
-    //    这道闸门永远是红的。把误报放进来，闸门才是可用的。
-    //    逐条依据：docs/guides/PRIVACY.md 是**讲解脱敏规则**的文档，里面的
-    //    `C:\Users\<名字>\…` / `https://user:pass@host` / `-----BEGIN … PRIVATE KEY-----`
-    //    就是它要举例的占位符；src/bridge.js:1706 是注释里的示例 `<local-path>/audio/xxx.mp3`；
-    //    src/bridge.js 的 `accessToken:` 与 src/dsh-client.js 的 `secret =` 命中的都是
-    //    **运行时从配置/凭据文件读取**的赋值，源码里没有任何凭据字面量。
-    //    ⚠️ 代价必须说清：allowPaths 是**按文件**粒度放行的，所以 bridge.js / dsh-client.js
-    //    今后新增的真实泄漏不会被扫出来。要收紧，正确做法是给扫描器加
-    //    「文件 + 规则名」粒度（或让凭据规则只认高熵字面量），而不是继续往这里加文件。
-    'docs/guides/PRIVACY.md', 'src/bridge.js', 'src/dsh-client.js',
+    // 讲解脱敏规则的文档（含刻意举例的占位符，如 C:\Users\<名字>、https://user:pass@host）
+    'docs/guides/PRIVACY.md',
   ],
 };
 
@@ -91,10 +81,10 @@ function listFiles() {
     if (res.error || res.status !== 0) return null;
     return (res.stdout ?? '').split('\n').map((s) => s.trim()).filter(Boolean);
   };
-  const tracked = git(['ls-files']);
+  const tracked = git(['-c', 'core.quotepath=false', 'ls-files']);
   if (tracked) {
     if (trackedOnly) return { files: tracked, via: 'git ls-files' };
-    const others = git(['ls-files', '--others', '--exclude-standard']) ?? [];
+    const others = git(['-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard']) ?? [];
     return { files: [...new Set([...tracked, ...others])], via: 'git ls-files' };
   }
   // git 不可用（沙箱禁止 spawn / 没装 git / 不是仓库）：退化为目录遍历 + 读 .gitignore。
@@ -219,7 +209,11 @@ for (const rel of files) {
   // ② 内容级：一个文件里同一规则最多报 3 处（带行号），方便直接定位；不要把整文件刷屏。
   for (const rule of rules.deny) {
     let re;
-    try { re = new RegExp(rule.pattern, rule.flags ?? 'g'); }
+    try {
+      const baseFlags = rule.flags ?? '';
+      const flags = baseFlags.includes('g') ? baseFlags : `${baseFlags}g`;
+      re = new RegExp(rule.pattern, flags);
+    }
     catch (error) { console.error(`[privacy-scan] 规则「${rule.name}」正则非法：${error.message}`); continue; }
     re.lastIndex = 0;
     let m;
@@ -256,7 +250,7 @@ for (const rel of files) {
  */
 function isNoise(value, rule) {
   if (rule.requireNonHex && /^[0-9a-f]+$/i.test(value)) return true;
-  if (/^[A-Z0-9_]+$/.test(value)) return true;                       // 环境变量名/常量
+  if (/^[A-Z0-9_-]+$/.test(value)) return true;                      // 环境变量名/常量/审计标签
   if (/^[a-z0-9._-]+$/.test(value)) return true;                     // 文件名/包名/路径片段
   if (/^[A-Za-z0-9]+$/.test(value) && !(/[a-z]/.test(value) && /[A-Z]/.test(value) && /[0-9]/.test(value))) return true;
   return false;

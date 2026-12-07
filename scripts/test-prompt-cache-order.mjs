@@ -15,7 +15,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { test } from 'node:test';
 
-const SRC = fs.readFileSync('src/bridge.js', 'utf8');
+const SRC = fs.readFileSync(new URL('../src/bridge.js', import.meta.url), 'utf8');
 
 /** 从源码里取出提示词 `const base = roleLine + ...;` 那一段拼好的顺序 */
 function baseOrder() {

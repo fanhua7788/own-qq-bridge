@@ -21,44 +21,53 @@ function withTimeout(promise, ms, label) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-function ipv4FromLast32(lower) {
-  const parts = String(lower || '').split(':');
-  if (parts.length < 2) return null;
-  const last = parts[parts.length - 1];
-  const secondLast = parts[parts.length - 2];
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(last)) return last;
-  if (/^[0-9a-f]{1,4}$/.test(secondLast) && /^[0-9a-f]{1,4}$/.test(last)) {
-    const num = (parseInt(secondLast, 16) << 16) + parseInt(last, 16);
-    return `${(num >>> 24) & 255}.${(num >>> 16) & 255}.${(num >>> 8) & 255}.${num & 255}`;
+function expandIpv6Groups(h) {
+  let addr = String(h || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!addr.includes(':')) return null;
+  // Convert trailing dotted-quad IPv4 to two 16-bit hex groups
+  const dotted = addr.match(/^(.*:)(\d+\.\d+\.\d+\.\d+)$/);
+  if (dotted) {
+    const octets = dotted[2].split('.').map(Number);
+    if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    addr = `${dotted[1]}${hi}:${lo}`;
   }
-  return null;
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (missing < 0 || (halves.length === 1 && left.length !== 8)) return null;
+  const full = [...left, ...Array(missing).fill('0'), ...right];
+  if (full.length !== 8) return null;
+  const groups = full.map((g) => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN));
+  return groups.some((n) => !Number.isFinite(n)) ? null : groups;
+}
+
+function groupsToIpv4(hi, lo) {
+  return `${(hi >>> 8) & 255}.${hi & 255}.${(lo >>> 8) & 255}.${lo & 255}`;
 }
 
 function parseEmbeddedIpv4(h) {
-  const lower = String(h || '').toLowerCase().replace(/^\[|\]$/g, '');
-  if (!lower.includes(':')) return null;
-  const dotted = lower.match(/(\d+\.\d+\.\d+\.\d+)$/);
-  if (dotted) return dotted[1];
-  const m = lower.match(/^::(?:ffff:)?([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
-  if (m) {
-    const num = (parseInt(m[1], 16) << 16) + parseInt(m[2], 16);
-    return `${(num >>> 24) & 255}.${(num >>> 16) & 255}.${(num >>> 8) & 255}.${num & 255}`;
+  const groups = expandIpv6Groups(h);
+  if (!groups) return null;
+  // ::ffff:a.b.c.d (IPv4-mapped) / ::a.b.c.d (IPv4-compatible) / ::ffff:0:a.b.c.d (IPv4-translated)
+  const z03 = groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0;
+  if (z03 && ((groups[4] === 0 && (groups[5] === 0 || groups[5] === 0xffff)) || (groups[4] === 0xffff && groups[5] === 0))) {
+    if (groups[6] !== 0 || groups[7] > 1) return groupsToIpv4(groups[6], groups[7]);
   }
-  // 兼容 ::ffff:0:7f00:1、::ffff:0:c0a8:101、::c0a8:101 等非规范 IPv4-mapped/compatible 写法。
-  if (lower.startsWith('::ffff:') || lower.startsWith('::')) {
-    const embedded = ipv4FromLast32(lower);
-    if (embedded) return embedded;
+  // NAT64 well-known prefix 64:ff9b::/96
+  if (groups[0] === 0x0064 && groups[1] === 0xff9b && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0) {
+    return groupsToIpv4(groups[6], groups[7]);
   }
-  // NAT64 前缀（64:ff9b::/96 与 64:ff9b:1::/48）内嵌 IPv4，例如 64:ff9b::c0a8:101 -> 192.168.1.1
-  if (lower.startsWith('64:ff9b')) {
-    const embedded = ipv4FromLast32(lower);
-    if (embedded) return embedded;
+  // 6to4 prefix 2002::/16 (embedded IPv4 in groups[1]..groups[2], handles zero compression like 2002:7f00::1)
+  if (groups[0] === 0x2002) {
+    return groupsToIpv4(groups[1], groups[2]);
   }
-  const nat64 = lower.match(/^64:ff9b:(?:::)?(?:([0-9a-f]{1,4}):([0-9a-f]{1,4})|(\d+\.\d+\.\d+\.\d+))$/i);
-  if (nat64) {
-    if (nat64[3]) return nat64[3];
-    const num = (parseInt(nat64[1], 16) << 16) + parseInt(nat64[2], 16);
-    return `${(num >>> 24) & 255}.${(num >>> 16) & 255}.${(num >>> 8) & 255}.${num & 255}`;
+  // Teredo prefix 2001:0000::/32 (obfuscated IPv4 client address in last 32 bits, XOR 0xffff)
+  if (groups[0] === 0x2001 && groups[1] === 0x0000) {
+    return groupsToIpv4(groups[6] ^ 0xffff, groups[7] ^ 0xffff);
   }
   return null;
 }
@@ -95,13 +104,7 @@ export function isPrivateIp(ip) {
     const embedded = parseEmbeddedIpv4(h);
     if (embedded) return isPrivateIp(embedded);
     if (h.startsWith('2001:db8')) return true;
-    if (h.startsWith('2001:2:') || h.startsWith('2001:10:') || h.startsWith('2001:20:')) return true;
-    const sixth4 = h.match(/^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4}):/i);
-    if (sixth4) {
-      const num = (parseInt(sixth4[1], 16) << 16) + parseInt(sixth4[2], 16);
-      const ipv4 = `${(num >>> 24) & 255}.${(num >>> 16) & 255}.${(num >>> 8) & 255}.${num & 255}`;
-      if (isPrivateIp(ipv4)) return true;
-    }
+    if (h.startsWith('2001:2:') || h.startsWith('2001:10:') || h.startsWith('2001:20:') || h.startsWith('2001:0:') || h === '2001::') return true;
     if (h.startsWith('ff')) return true;
     return false;
   }

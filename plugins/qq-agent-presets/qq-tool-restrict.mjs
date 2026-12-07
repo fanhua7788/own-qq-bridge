@@ -292,16 +292,20 @@ const GUEST_HIDDEN_TOOLS = [
   'mcp__qq-album__qq_album_save_from_message', 'mcp__qq-album__qq_album_save_from_url',
   'mcp__qq-album__qq_album_save_from_file', 'mcp__qq-album__qq_album_browse',
   'mcp__qq-album__qq_album_view', 'mcp__qq-album__qq_album_list',
-  // 生活状态（心情/长期记忆/备忘/提醒/听歌/天气）
+  // 生活状态（心情/长期记忆/备忘/工坊/提醒/听歌/天气/余额）
   'mcp__qq-life__qq_set_mood', 'mcp__qq-life__qq_get_mood',
   'mcp__qq-life__qq_life_memory_write', 'mcp__qq-life__qq_life_memory_read', 'mcp__qq-life__qq_life_memory_remove',
+  'mcp__qq-life__qq_life_memory_tidy',
   'mcp__qq-life__qq_checkpoint_write', 'mcp__qq-life__qq_checkpoint_read',
+  'mcp__qq-life__qq_work_save', 'mcp__qq-life__qq_work_list',
   'mcp__qq-life__qq_remind_set', 'mcp__qq-life__qq_remind_list', 'mcp__qq-life__qq_remind_cancel',
-  'mcp__qq-life__qq_now_playing', 'mcp__qq-life__qq_environment',
+  'mcp__qq-life__qq_now_playing', 'mcp__qq-life__qq_environment', 'mcp__qq-life__qq_balance',
   // 网关探活（管理员诊断用）
   'mcp__snowluma-host__snowluma_status',
-  // 直发工具：目标不受会话令牌约束的老接口，客人一律走 qq_send_message
+  // 直发工具与非客人白名单工具：客人一律走 GUEST_SAFE_EXACT
   'mcp__snowluma__qq_send_group_message', 'mcp__snowluma__qq_send_private_message', 'mcp__snowluma__qq_send_burst',
+  'mcp__snowluma__qq_send_voice', 'mcp__snowluma__qq_list_voices', 'mcp__snowluma__qq_report_feedback',
+  'mcp__snowluma__qq_set_sticker_remark', 'mcp__snowluma__qq_send_face', 'mcp__snowluma__qq_status',
 ]
 
 /** 客人会话执行期白名单：基础聊天闭环 + 网页搜索。 */

@@ -17,8 +17,9 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { createLifeStore, resolveLifeDir, MEMORY_CATEGORIES, CATEGORY_LABELS } from './life-store.js';
-// 余额：只读本机 DSH 的用量统计（她心疼"花他的钱"时得报得出数字）
+// 余额：只读本机 DSH 的用量统计
 import { readUsageBalance, formatMoney, estimateRunway } from './usage-balance.js';
+import { SENSITIVE_RE } from './sensitive.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
@@ -39,14 +40,22 @@ const lifeCfg = (cfg.life && typeof cfg.life === 'object') ? cfg.life : {};
 // 工坊作品不走链接投递：链接在 QQ 里有风控风险，桥接会直接把作品原文件发到他 QQ。
 // （手机上也支持用浏览器打开本机 LAN 页面，但那只是备用，不往聊天里贴。）
 
+const toFiniteNum = (v) => {
+  if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+};
+
 const weatherCfgOverride = {};
-if (Number.isFinite(Number(lifeCfg.lat)) && Number.isFinite(Number(lifeCfg.lon))) {
-  weatherCfgOverride.lat = Number(lifeCfg.lat);
-  weatherCfgOverride.lon = Number(lifeCfg.lon);
-  if (lifeCfg.city) weatherCfgOverride.city = String(lifeCfg.city);
-  // 中国天气网城市编号：填了就直接用观测站数据，不填按城市名自动查。
-  if (lifeCfg.cityCode) weatherCfgOverride.cityCode = String(lifeCfg.cityCode);
+const latNum = toFiniteNum(lifeCfg.lat);
+const lonNum = toFiniteNum(lifeCfg.lon);
+if (latNum != null && lonNum != null) {
+  weatherCfgOverride.lat = latNum;
+  weatherCfgOverride.lon = lonNum;
 }
+if (lifeCfg.city) weatherCfgOverride.city = String(lifeCfg.city);
+// 中国天气网城市编号：填了就直接用观测站数据，不填按城市名自动查。
+if (lifeCfg.cityCode) weatherCfgOverride.cityCode = String(lifeCfg.cityCode);
 
 const store = createLifeStore({
   dir: resolveLifeDir({ root: ROOT, dir: lifeCfg.dir }),
@@ -127,7 +136,7 @@ server.tool(
   {
     category: z.enum(MEMORY_CATEGORIES).describe('分类'),
     text: z.string().describe('一句话，最多 300 字'),
-    key: z.string().optional().describe('可选：这条关于谁/什么，例如「主人」「羽毛球」'),
+    key: z.string().optional().describe('可选：这条关于谁/什么，例如「主人」「音乐」'),
   },
   async ({ category, text: content, key }) => {
     try {
@@ -247,6 +256,9 @@ server.tool(
   },
   async ({ title, content, kind, send }) => {
     try {
+      if (SENSITIVE_RE.test(String(title ?? '')) || SENSITIVE_RE.test(String(content ?? ''))) {
+        return fail('作品内容命中敏感信息审计（疑似路径/密钥/令牌），已拒绝保存');
+      }
       const hidden = send === false;
       const row = store.saveWork({ title, content, kind, hidden });
       return text(hidden
@@ -387,7 +399,9 @@ server.tool(
       if (b.balance != null) lines.push(`余额：${formatMoney(b.balance)}`);
       if (b.todayUsage != null) lines.push(`今天花掉：${formatMoney(b.todayUsage)}`);
       const run = estimateRunway(b.balance, b.history);
-      if (run.daysLeft != null) {
+      if (run.empty) {
+        lines.push('余额已经用完了');
+      } else if (run.daysLeft != null) {
         const avg = formatMoney(run.dailyAvg);
         const days = run.daysLeft;
         const span = days >= 2 ? `约 ${days.toFixed(1)} 天` : days >= 1 ? `大概一天多` : `不到一天`;

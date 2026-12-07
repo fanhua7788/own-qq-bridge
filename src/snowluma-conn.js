@@ -56,7 +56,7 @@ export function readOneBotTokens(homeDir) {
     const m = /^onebot_(\d+)\.json$/i.exec(e.name);
     if (!m) continue;
     try {
-      const j = JSON.parse(fs.readFileSync(path.join(dir, e.name), 'utf8'));
+      const j = JSON.parse(fs.readFileSync(path.join(dir, e.name), 'utf8').replace(/^\uFEFF/, ''));
       const nets = j?.networks ?? {};
       const http = Array.isArray(nets.httpServers) ? nets.httpServers[0] : null;
       const ws = Array.isArray(nets.wsServers) ? nets.wsServers[0] : null;
@@ -218,6 +218,19 @@ export function persistSnowLumaEndpoint(cfgPath, { accessToken, wsUrl, httpUrl }
   // —— 那是对用户文件的**字节级**静默改动（Windows 编辑器/工具常写 BOM），会让文件在 git 里
   // 显示成整文件重写，也可能影响按字节读它的其它程序。只改该改的字段，编码原样保留。
   const serialized = JSON.stringify(cfg, null, 2) + '\n';
-  fs.writeFileSync(cfgPath, hadBom ? `\uFEFF${serialized}` : serialized, 'utf8');
+  const outText = hadBom ? `\uFEFF${serialized}` : serialized;
+  const tmp = `${cfgPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  fs.writeFileSync(tmp, outText, 'utf8');
+  try {
+    fs.renameSync(tmp, cfgPath);
+  } catch (err) {
+    if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
+      fs.writeFileSync(cfgPath, outText, 'utf8');
+      try { fs.unlinkSync(tmp); } catch {}
+    } else {
+      try { fs.unlinkSync(tmp); } catch {}
+      throw err;
+    }
+  }
   return { updated: true, changed };
 }

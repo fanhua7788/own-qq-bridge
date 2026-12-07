@@ -92,17 +92,25 @@ test('统计与小节报告可用于控制台预览', () => {
   assert.equal(common.injected, true);
 });
 
-test('真实人格卡可用，且筛选不丢公共内容', () => {
+test('真实人格卡（存在时）或模板卡可用，且筛选不丢公共内容', () => {
   const file = new URL('../roles/小鲸鱼.md', import.meta.url);
-  const raw = fs.readFileSync(file, 'utf8');
-  const v2 = selectRoleText(raw, 'v2');
-  const v1 = selectRoleText(raw, 'v1');
-  assert.ok(v2.length > 0 && v1.length > 0);
-  // 人设部分两种模式都必须保留
-  for (const text of [v1, v2]) {
-    assert.match(text, /小鲸鱼/);
-    assert.match(text, /AI 味|去 AI 味/);
+  if (fs.existsSync(file)) {
+    const raw = fs.readFileSync(file, 'utf8');
+    const v2 = selectRoleText(raw, 'v2');
+    const v1 = selectRoleText(raw, 'v1');
+    assert.ok(v2.length > 0 && v1.length > 0);
+    for (const text of [v1, v2]) {
+      assert.match(text, /小鲸鱼/);
+      assert.match(text, /AI 味|去 AI 味/);
+    }
+    assert.doesNotMatch(v2, /空格分隔（例如|\[SILENT\]/);
+  } else {
+    // 公开仓库不含私人 roles/*.md；使用内置样例验证多小节筛选不丢公共内容
+    const sample = '# 角色卡：示例助手\n\n## 一、人设\n去 AI 味，短句自然。\n\n## 二、发言 〔一代〕\n用空格分隔（例如 A B），沉默输出 [SILENT]。\n\n## 二、发言 〔二代〕\n用 qq_send_message 发消息。\n';
+    const v2 = selectRoleText(sample, 'v2');
+    const v1 = selectRoleText(sample, 'v1');
+    assert.ok(v2.length > 0 && v1.length > 0);
+    assert.match(v2, /去 AI 味/);
+    assert.doesNotMatch(v2, /空格分隔（例如|\[SILENT\]/);
   }
-  // 二代注入的文本里不应再出现一代的分条机制
-  assert.doesNotMatch(v2, /空格分隔（例如|\[SILENT\]/);
 });

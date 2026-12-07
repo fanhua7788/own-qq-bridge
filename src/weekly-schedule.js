@@ -1,31 +1,24 @@
-// weekly-schedule.js · 每周一次的「课表周次核对」静默提示
+// weekly-schedule.js · 每周一次的「周次日程核对」静默提示
 //
-// 为什么要它（2026-11-04）：
-//   他的课表是**按周次变化**的 —— 例如「示例日程A 5-9 周」、
-//   「示例日程B 9-16 周」、「示例日程C 6-9 周」。
-//   而示例助手的记忆是静态快照：第 9 周记下来的"今天有示例日程"，到第 10 周就不成立了。
-//   她不会自己意识到「周次翻篇了」，于是照旧记的内容答 —— 这就是"记忆会出错"的另一半。
-//
-//   所以我们每周一早上给她一次静默提示：**这周是第几周 + 让她自己核对课表**，
-//   顺便提醒她把不再开的课从计划里划掉、把新开的课加进来。
+// 周期性日程（例如按周次起止的课程或计划）会随周次变化，而长期记忆是静态快照。
+// 每周固定时间投递一条静默提示（本周周次 + 核对提醒），帮助模型及时更新过期条目。
 //
 // 和 daily-routine 的区别：
 //   · daily-routine = 每天早晚两次（早安/晚安）；
-//   · 这个是**每周一次**（默认周一 07:50，在他通常起床前），只投递一条静默提示。
+//   · 这个是每周一次（默认周一 07:50），只投递一条静默提示。
 //
 // 投递方式一致：deliver(text) → 桥接的 deliverPrompt(key, text, {silent:true})，
-// 只进 AI 上下文、不直接发 QQ 消息（她要发不发、发什么，由她自己决定）。
+// 只进 AI 上下文、不直接发 QQ 消息。
 //
-// 补发窗口默认 12 小时（周一上午正好没开机也算数）；超过就不补了
-// （周三突然说"这周第几周"会很怪）。
+// 补发窗口默认 12 小时；超过就不补了。
 
 import fs from 'node:fs';
 import path from 'node:path';
 
-/** 学期基准：用来算「这周是第几周」。2026-11-04（周三）是第 9 周。 */
+/** 默认基准周次：可在 config.json 的 weeklySchedule.anchorWeek 中按需覆盖。 */
 export const DEFAULT_ANCHOR = {
-  weekStart: '2026-11-02',   // 第 9 周的周一（这样 weekOf 算出来的第 9 周对齐）
-  week: 9,
+  weekStart: '2026-09-07',
+  week: 1,
 };
 
 function dayKey(ts) {
@@ -62,15 +55,15 @@ export function weekOf(ts, anchor = DEFAULT_ANCHOR) {
   return Number(anchor.week) + weeksDiff;
 }
 
-/** 默认提示文案：把周次直接算好告诉她，省得她自己推。 */
-export function defaultText({ week, monday, total = 18 }) {
+/** 默认提示文案：把周次直接算好，避免模型自己推算；具体重点事项可通过 notes 传入。 */
+export function defaultText({ week, monday, notes = '' }) {
   const lines = [
-    `【每周课表核对】新的一周开始了，这周是第 ${week} 周（周一 ${monday}）。`,
-    '他的课表是按周次变化的，不是每周都一样，所以答"今天有什么课"之前先按这个周次核对一遍：',
-    '· 你记忆里那些写了「X-Y周」的课，先看这周在不在这个区间里；不在区间的那门课，这周不用去、也别提醒他去。',
-    '· 如果记忆里记录了阶段性起止的日程或课程，请按当前周次核对起止区间。',
-    '· 如果这周刚好有课停开或新开，就趁现在把记忆里那一条更新一下（用 qq_life_memory_write / qq_life_memory_remove），别让下周再答错。',
-    '跟他说的时候不用报"第几周"这种话，直接说该上什么课就行。',
+    `【每周日程核对】新的一周开始了，这周是第 ${week} 周（周一 ${monday}）。`,
+    '周期性日程（例如按周次起止的课程/安排）不是每周都一样，回答今天有什么安排之前先按这个周次核对一遍：',
+    '· 记忆里标了「X-Y周」的条目，先看这周在不在这个区间里；不在区间的条目本周不再有效，不要提醒对方。',
+    ...(String(notes || '').trim() ? [`· 重点核对：${String(notes).trim()}`] : []),
+    '· 如果本周刚好有条目开始或结束，趁现在把记忆里对应条目更新一下（用 qq_life_memory_write / qq_life_memory_remove），避免后续答错。',
+    '跟对方说话时不用报"第几周"这种话，直接说当天该做的事就行。',
   ];
   return lines.join('\n');
 }
@@ -102,13 +95,20 @@ export function createWeeklySchedule(opts) {
     if (!statePath) return;
     try {
       fs.mkdirSync(path.dirname(statePath), { recursive: true });
-      fs.writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf8');
+      const tmp = `${statePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const body = JSON.stringify(state, null, 2);
+      fs.writeFileSync(tmp, body, 'utf8');
+      try { fs.renameSync(tmp, statePath); } catch {
+        fs.writeFileSync(statePath, body, 'utf8');
+        try { fs.unlinkSync(tmp); } catch {}
+      }
     } catch (e) {
       log('状态写不进去（忽略）:', e?.message ?? e);
     }
   }
 
   let timer = null;
+  let startupTimer = null;
   let busy = false;
 
   /** 本周一的 dayKey —— 用它做「这周已投递过」的幂等键 */
@@ -117,7 +117,9 @@ export function createWeeklySchedule(opts) {
   }
 
   function slotTs(ts) {
-    const [h, m] = String(at).split(':').map(Number);
+    const parts = String(at).split(':');
+    const h = parts[0] !== '' && parts[0] != null ? Number(parts[0]) : NaN;
+    const m = parts[1] !== '' && parts[1] != null ? Number(parts[1]) : NaN;
     const d = new Date(ts);
     return new Date(d.getFullYear(), d.getMonth(), d.getDate(),
       Number.isFinite(h) ? h : 7, Number.isFinite(m) ? m : 50, 0, 0).getTime();
@@ -153,8 +155,6 @@ export function createWeeklySchedule(opts) {
     const slot = slotTs(nowTs);
     // 到日子了（且是设定的那个星期几）
     if (isoDow !== weekday) {
-      // 不是目标日：如果这周的 slot 已经过去很久，就标记跳过，免得周日突然补发
-      if (nowTs - slot > graceMs + 7 * 86400000) { state.lastWeekKey = wk; save(); }
       return { ok: false, skipped: 'wrong-day' };
     }
     if (nowTs >= slot && nowTs - slot <= graceMs) return fire(nowTs);
@@ -167,12 +167,15 @@ export function createWeeklySchedule(opts) {
     timer = setInterval(() => { tick().catch(() => {}); }, 60 * 1000);
     timer.unref?.();
     log(`已武装 · 每周星期 ${weekday} ${at} · 补发窗口 ${Math.round(graceMs / 60000)}min · 基准第 ${anchor.week} 周（${anchor.weekStart}）`);
-    setTimeout(() => { tick().catch(() => {}); }, 2 * 60 * 1000).unref?.();
+    startupTimer = setTimeout(() => { startupTimer = null; tick().catch(() => {}); }, 2 * 60 * 1000);
+    startupTimer.unref?.();
   }
 
   function stop() {
     if (timer) clearInterval(timer);
+    if (startupTimer) clearTimeout(startupTimer);
     timer = null;
+    startupTimer = null;
   }
 
   return {

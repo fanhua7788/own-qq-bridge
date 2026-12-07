@@ -25,7 +25,7 @@ import { NodeApiClient } from './dsh-client.js';
  * @returns {number[]} 升序端口列表；netstat 不可用时返回 []
  */
 export function localListeningPorts() {
-  const r = spawnSync('netstat', ['-ano'], { encoding: 'utf8', windowsHide: true });
+  const r = spawnSync('netstat', ['-ano'], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
   if (r.status !== 0 || !r.stdout) return [];
   const ports = new Set();
   for (const line of String(r.stdout).split(/\r?\n/)) {

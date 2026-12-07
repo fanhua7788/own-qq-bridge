@@ -1,11 +1,7 @@
-// 每周课表核对定时器（src/weekly-schedule.js）回归。
+// 每周日程核对定时器（src/weekly-schedule.js）回归。
 //
-// 背景（2026-11-04）：他的课表是**按周次变化**的 —— 示例日程A 5-9 周、
-// 示例日程B 9-16 周、示例日程C 6-9 周。
-// 而她的记忆是静态快照：第 9 周记下的"今天有示例日程"，到第 10 周就不成立了。
-// 她不会自己意识到周次翻篇，于是照旧记忆继续答错 —— 这是"记忆会出错"的另一半。
-//
-// 所以每周一早上给她一条静默提示：这周第几周 + 让她核对哪些课这周不开了。
+// 背景：周期性日程可能按周次起止变化，而长期记忆是静态快照；
+// 每周一早上投递一次静默提示（本周周次 + 核对提醒），避免答错过期日程。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -79,9 +75,7 @@ test('周一到点投递，并且文案里算好了周次', async () => {
   assert.equal(sent.length, 1);
   assert.match(sent[0], /第 9 周/, '文案要写出第几周');
   assert.match(sent[0], /2026-11-02/, '要写出本周一日期');
-  // 真正有价值的部分：提醒她核对哪些课会开/停
-  assert.match(sent[0], /示例日程A/, '要点名会中途停的课');
-  assert.match(sent[0], /示例日程B/);
+  assert.match(sent[0], /X-Y周|区间/, '要提醒核对起止周次区间');
   assert.match(sent[0], /memory_write|qq_life_memory/, '要告诉她怎么更新记忆');
 });
 
@@ -148,14 +142,12 @@ test('状态落盘：重启后知道这周投过了，不会补第二遍', async
 
 // ══════════════════════════ 文案 ══════════════════════════
 
-test('defaultText 把周次和日期都算好；没有"第几周"的废话给他说', () => {
-  const t = defaultText({ week: 10, monday: '2026-11-09' });
+test('defaultText 把周次和日期都算好；支持可选 notes；没有"第几周"的废话', () => {
+  const t = defaultText({ week: 10, monday: '2026-11-09', notes: '示例课程A（5-9周）' });
   assert.match(t, /第 10 周/);
   assert.match(t, /2026-11-09/);
-  // 提醒她别把"第几周"讲给他听
   assert.match(t, /不用报|直接说/);
-  // 空的周次也不能编
-  assert.ok(t.includes('5-9周') || t.includes('5-9 周'), '要点名 5-9 周这类会停的课');
+  assert.ok(t.includes('示例课程A（5-9周）'), '传入的重点核对项应出现在文案中');
 });
 
 test('buildText 抛错不影响投递（退回默认文案）', async () => {

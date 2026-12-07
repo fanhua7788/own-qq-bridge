@@ -49,15 +49,20 @@ const TOPIC_SYNONYMS = [
 
 // 体感温度（Steadman apparent temperature，澳洲气象局版本）：
 // AT = Ta + 0.33e − 0.70ws − 4.00，e = 水汽压(hPa)，ws = 风速(m/s)。
-// ⚠️ 只用来填 open-meteo 兜底路径的缓存字段 feels，**不注入提示词、也不给工具显示**：
-// 2026-10-26 实测同一个时刻（示例城市实测 27.7°C / 湿度 50%），本公式给 28.3°C，
-// 他手机上的天气软件给 26°C —— 各家体感算法能差 2~4 度，报数字只会跟他对不上。
-// 现在给她的是气温 + 湿度 + 风 + 官方舒适度文案，角色卡里也写明了不许自己换算体感。
+// ⚠️ 只用来填 open-meteo 兜底路径的缓存字段 feels，不注入提示词也不直接给工具显示，
+// 因为各家体感算法差异较大（常相差 2~4°C），直接报数字容易与用户手机软件对不上。
+function toFiniteNumber(v) {
+  if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
 function apparentTempC({ tempC, humidity, windKmh } = {}) {
-  const ta = Number(tempC);
-  const rh = Number(humidity);
-  if (!Number.isFinite(ta) || !Number.isFinite(rh)) return null;
-  const ws = Number.isFinite(Number(windKmh)) ? Math.max(0, Number(windKmh)) / 3.6 : 1.5;
+  const ta = toFiniteNumber(tempC);
+  const rh = toFiniteNumber(humidity);
+  if (ta == null || rh == null) return null;
+  const windNum = toFiniteNumber(windKmh);
+  const ws = windNum != null ? Math.max(0, windNum) / 3.6 : 1.5;
   const e = (rh / 100) * 6.105 * Math.exp((17.27 * ta) / (237.7 + ta));
   const at = ta + 0.33 * e - 0.70 * ws - 4.0;
   return Math.round(at * 10) / 10;
@@ -93,10 +98,21 @@ function readJson(file, fallback) {
 }
 
 function writeJsonAtomic(file, value) {
-  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  const rand = Math.random().toString(36).slice(2, 8);
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${rand}`;
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(tmp, JSON.stringify(value, null, 2), 'utf8');
-  fs.renameSync(tmp, file);
+  const text = JSON.stringify(value, null, 2);
+  fs.writeFileSync(tmp, text, 'utf8');
+  try {
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
+      try { fs.writeFileSync(file, text, 'utf8'); } finally { try { fs.unlinkSync(tmp); } catch {} }
+      return;
+    }
+    try { fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
 }
 
 function rid() {
@@ -128,9 +144,10 @@ export function createLifeStore(opts = {}) {
   }
 
   function setMood({ mood, energy = null, note = '' }) {
+    const energyNum = toFiniteNumber(energy);
     const row = {
       mood: String(mood ?? '').slice(0, 40),
-      energy: Number.isFinite(Number(energy)) ? Math.max(0, Math.min(100, Math.round(Number(energy)))) : null,
+      energy: energyNum != null ? Math.max(0, Math.min(100, Math.round(energyNum))) : null,
       note: String(note ?? '').slice(0, 120),
       t: Date.now(),
     };
@@ -145,7 +162,7 @@ export function createLifeStore(opts = {}) {
   function moodStyleHint(mood, energy) {
     const m = String(mood || '');
     const bits = [];
-    const e = Number.isFinite(Number(energy)) ? Number(energy) : null;
+    const e = toFiniteNumber(energy);
     if (e != null && e < 30) bits.push('精力很低：句子短、少解释、想睡就直说');
     else if (e != null && e < 60) bits.push('精力一般：话少一点，别硬撑长篇');
     if (/烦|气|火|恼|无语|崩|累死|受不了/.test(m)) bits.push('有点火：更冲、更短，别讲道理');
@@ -179,7 +196,7 @@ export function createLifeStore(opts = {}) {
     const raw = readJson(checkpointFile, []);
     const list = Array.isArray(raw) ? raw : [];
     const row = {
-      id: `cp-${Date.now().toString(36)}`,
+      id: `cp-${rid()}`,
       t: Date.now(),
       text,
       tags: Array.isArray(tags) ? tags.slice(0, 5).map((s) => String(s).slice(0, 20)).filter(Boolean) : [],
@@ -228,9 +245,15 @@ export function createLifeStore(opts = {}) {
     if (!body.trim()) throw new Error('内容不能是空的');
     if (body.length > 60000) throw new Error('内容太长（最多 60000 字符）');
     fs.mkdirSync(worksDir, { recursive: true });
-    const id = `w-${Date.now().toString(36)}`;
+    const id = `w-${rid()}`;
     const file = `${id}${WORK_KINDS[k]}`;
-    fs.writeFileSync(path.join(worksDir, file), body, 'utf8');
+    const target = path.join(worksDir, file);
+    const tmp = `${target}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    fs.writeFileSync(tmp, body, 'utf8');
+    try { fs.renameSync(tmp, target); } catch {
+      fs.writeFileSync(target, body, 'utf8');
+      try { fs.unlinkSync(tmp); } catch {}
+    }
     const raw = readJson(worksIndexFile, []);
     const rows = Array.isArray(raw) ? raw : [];
     // hidden=true：只放进工坊，桥接不会自动发给他——等他自己翻到。
@@ -362,9 +385,9 @@ export function createLifeStore(opts = {}) {
 
   function scoreRow(row, terms) {
     if (!terms.length) return 0;
-    const text = `${row.text || ''} ${row.key || ''}`;
+    const text = `${row.text || ''} ${row.key || ''}`.toLowerCase();
     let score = 0;
-    for (const term of terms) if (text.includes(term)) score += 1;
+    for (const term of terms) if (text.includes(term.toLowerCase())) score += 1;
     return score;
   }
 
@@ -409,8 +432,11 @@ export function createLifeStore(opts = {}) {
       const kept = [];
       for (const row of list) {
         const nb = bigramsOf(normText(row.text));
+        const rowKey = String(row.key ?? '').trim();
         let mergedInto = null;
         for (const k of kept) {
+          const kKey = String(k.key ?? '').trim();
+          if (rowKey && kKey && rowKey !== kKey) continue;
           const nt = normText(k.text);
           const nr = normText(row.text);
           const sim = jaccard(nb, bigramsOf(nt));
@@ -478,8 +504,8 @@ export function createLifeStore(opts = {}) {
       let blockLen = b.head.length;
       for (const item of b.items) {
         const extra = (items.length ? 1 : 0) + item.length;
-        // 严格按预算收：宁可这条不给，也不让整段超出后被硬切半句
-        if (used + blockLen + extra > maxChars) break;
+        // 严格按预算收：单条放不下时跳过它继续尝试后续较短条目，不硬切半句
+        if (used + blockLen + extra > maxChars) continue;
         items.push(item);
         blockLen += extra;
       }
@@ -535,7 +561,10 @@ export function createLifeStore(opts = {}) {
   }
 
   function dueReminders(now = Date.now()) {
-    return readReminders().filter((r) => !r.done && Number(r.at) <= now);
+    return readReminders().filter((r) => {
+      const at = toFiniteNumber(r.at);
+      return !r.done && at != null && at <= now;
+    });
   }
 
   function markReminderDone(id) {
@@ -549,7 +578,10 @@ export function createLifeStore(opts = {}) {
   }
 
   function upcomingReminders(now = Date.now(), windowMs = 2 * 3600 * 1000) {
-    return readReminders().filter((r) => !r.done && Number(r.at) > now && Number(r.at) <= now + windowMs);
+    return readReminders().filter((r) => {
+      const at = toFiniteNumber(r.at);
+      return !r.done && at != null && at > now && at <= now + windowMs;
+    });
   }
 
   // ── 环境：天气 + 他在听什么 ──────────────────────────────────────────
@@ -605,9 +637,7 @@ export function createLifeStore(opts = {}) {
   let weatherBusy = false;
 
   // ── 中国天气网（中央气象台）观测站数据 ────────────────────────────────
-  // 2026-10-26 实况：open-meteo 模型给某城市 30.3°C / 基本晴，中国天气网观测站同时刻是
-  // 27.7°C / 晴、湿度 49%（模型给 35%）——差 2~3 度，她说"外头挺热的"就跟实际对不上。
-  // 所以优先拿观测站数据，失败再退回 open-meteo。
+  // 优先拿观测站实况（模型预测常与观测站差 2~3°C），失败再退回 open-meteo。
   // 一个响应里可能有好几段 "var xxx = {...};"，逐段解析，返回全部对象。
   function cwwJsonAll(text) {
     const out = [];
@@ -680,6 +710,7 @@ export function createLifeStore(opts = {}) {
       const res = await fetch(`http://toy1.weather.com.cn/search?cityname=${encodeURIComponent(name)}`, {
         headers: { Referer: 'http://www.weather.com.cn/' }, signal: AbortSignal.timeout(8000),
       });
+      if (!res.ok) return null;
       const txt = await res.text();
       const arr = JSON.parse(txt.replace(/^\s*\(/, '').replace(/\)\s*;?\s*$/, ''));
       const parts = (Array.isArray(arr) ? arr : []).map((x) => String(x?.ref || '').split('~'));
@@ -699,9 +730,11 @@ export function createLifeStore(opts = {}) {
       fetch(`http://d1.weather.com.cn/dingzhi/${code}.html`, { headers, signal: AbortSignal.timeout(8000) }).catch(() => null),
       fetch(`http://d1.weather.com.cn/weather_index/${code}.html`, { headers, signal: AbortSignal.timeout(8000) }).catch(() => null),
     ]);
+    if (!skRes.ok) return null;
     const sk = cwwJson(await skRes.text());
     if (!sk || sk.temp == null) return null;
-    const dz = dzRes ? (cwwJson(await dzRes.text())?.weatherinfo ?? null) : null;
+    const dzText = dzRes && dzRes.ok ? await dzRes.text().catch(() => '') : '';
+    const dz = dzText ? (cwwJson(dzText)?.weatherinfo ?? null) : null;
     const num = (v) => {
       const raw = String(v ?? '').replace(/[^\d.-]/g, '');
       if (!raw) return null;   // 空字段别变成 0（否则会显示"今天 0~0°C"）
@@ -710,9 +743,9 @@ export function createLifeStore(opts = {}) {
     };
     const temp = num(sk.temp);
     const humidity = num(sk.SD);
-    // 舒适度指数（官方文案）：比"体感几度"可靠——各家体感公式差很多，同一个 27.7°C
-    // 能算出 24~29，报数字只会跟她手机上那个软件打架（2026-10-26：手机显示体感 26）。
-    const zs = zsRes ? (cwwJsonAll(await zsRes.text()).find((o) => o && o.zs)?.zs ?? null) : null;
+    // 舒适度指数（官方文案）：比"体感几度"可靠——各家体感公式差很多，直接报数字容易对不上。
+    const zsText = zsRes && zsRes.ok ? await zsRes.text().catch(() => '') : '';
+    const zs = zsText ? (cwwJsonAll(zsText).find((o) => o && o.zs)?.zs ?? null) : null;
     return {
       city: String(sk.cityname || cityName || ''),
       desc: String(sk.weather || '').trim(),
@@ -753,6 +786,7 @@ export function createLifeStore(opts = {}) {
       if ((lat == null || lon == null) && locFresh) ({ lat, lon, city } = cache.location);
       if (lat == null || lon == null) {
         const res = await fetch('http://ip-api.com/json/?fields=status,lat,lon,city', { signal: AbortSignal.timeout(6000) });
+        if (!res.ok) throw new Error(`ip-api HTTP ${res.status}`);
         const j = await res.json();
         if (j?.status !== 'success') throw new Error(`ip-api: ${j?.message ?? 'failed'}`);
         lat = j.lat; lon = j.lon; city = j.city;
@@ -763,16 +797,18 @@ export function createLifeStore(opts = {}) {
         + '&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max'
         + '&timezone=Asia%2FShanghai&forecast_days=1';
       const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+      if (!res.ok) throw new Error(`open-meteo HTTP ${res.status}`);
       const j = await res.json();
       const cur = j?.current ?? {};
-      const num0 = (v) => (Number.isFinite(Number(v)) ? Number(v) : null);
+      const num0 = (v) => toFiniteNumber(v);
       const daily = j?.daily ?? {};
+      const feelsNum = toFiniteNumber(cur.apparent_temperature);
       writeEnvCache({
         weather: {
           city: city || '',
           desc: WEATHER_CODES[cur.weather_code] ?? `代码${cur.weather_code}`,
-          feels: Number.isFinite(Number(cur.apparent_temperature))
-            ? Math.round(Number(cur.apparent_temperature) * 10) / 10
+          feels: feelsNum != null
+            ? Math.round(feelsNum * 10) / 10
             : apparentTempC({ tempC: num0(cur.temperature_2m), humidity: num0(cur.relative_humidity_2m), windKmh: num0(cur.wind_speed_10m) }),
           temp: cur.temperature_2m,
           humidity: cur.relative_humidity_2m,
@@ -841,18 +877,13 @@ export function createLifeStore(opts = {}) {
           parts.push(`【你设过的提醒】${upcoming.slice(0, 3).map((r) => `${fmt(r.at)}「${r.content}」`).join('；')}——到点系统会叫你，你也可以提前想到`);
         }
         // 分层记忆 + 按话题检索：focusText 由桥接传最近几条消息，用来挑「相关往事」。
-        //
-        // 预算 900 → 1600（2026-11-04）。原来 900 会把**单条超长的记忆整条丢掉**
-        // （layeredMemory 的策略是「宁可这条不给，也不让整段超出后被硬切半句」），
-        // 实测：一条超长条目怎么检索都取不到，
-        // 她答"今天有什么课"时只能瞎猜或记错 —— 这就是"记忆有时会出错"的真因。
-        // 拆成按天短条目 + 提高预算一起做，才能既装得下、又不会整条丢失。
+        // 预算 1600：避免单条较长记忆在预算约束下无法入选。
         const layered = layeredMemory({ focusText, maxChars: 1600 });
         if (layered) parts.push(`【你记得的事】（这些是你记下来的事，括号里是「多久以前」——别当成刚刚发生）\n${layered}`);
       }
 
       const envBits = [];
-      const w = weather({ weatherCfg });
+      const w = weather({ cfgOverride: weatherCfg });
       if (w) {
         const wetBit = w.humidity != null ? `，湿度 ${w.humidity}%` : '';
         const windBit = w.wind ? `，${w.windDir || ''}${w.wind}` : '';
@@ -888,8 +919,11 @@ export function createLifeStore(opts = {}) {
             if (b.balance != null) bits.push(`还剩 ${formatMoney(b.balance)}`);
             if (b.todayUsage != null) bits.push(`今天花掉 ${formatMoney(b.todayUsage)}`);
             const run = estimateRunway(b.balance, b.history);
-            if (run.daysLeft != null) {
-              bits.push(`按最近 ${run.basis} 天日均 ${formatMoney(run.dailyAvg)} 算大概还能撑 ${run.daysLeft >= 2 ? `${run.daysLeft.toFixed(1)} 天` : '一天多'}`);
+            if (run.empty) {
+              bits.push('余额已经用完了');
+            } else if (run.daysLeft != null) {
+              const span = run.daysLeft >= 2 ? `${run.daysLeft.toFixed(1)} 天` : run.daysLeft >= 1 ? '一天多' : '不到一天';
+              bits.push(`按最近 ${run.basis} 天日均 ${formatMoney(run.dailyAvg)} 算大概还能撑 ${span}`);
             }
             parts.push(`【钱】${bits.join('；')}（想细看用 qq_balance；这是照最近速度估的，不是准数）`);
           }

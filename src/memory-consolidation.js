@@ -11,9 +11,8 @@
 //     · 这个：每天固定时刻递一句话，**由她自己判断**什么值得记、写进哪一类。
 //
 // 为什么强调「一条一句话、写短」：
-//   `layeredMemory` 的预算是硬截断（宁可整条不给也不切半句），实测一条 1386 字符的
-//   完整课表在 900 字符预算下**怎么检索都取不到**（静默丢弃，没有任何报错）。
-//   所以写长条目 = 白写。这条必须在提示里说清楚，否则她会写一整段。
+//   `layeredMemory` 的预算是硬截断（宁可整条不给也不切半句），单条超长条目
+//   在预算限制下检索时容易无法入选。所以写长条目容易白写，必须在提示里说清楚。
 //
 // 投递方式：deliver(text) → 桥接的 deliverPrompt(key, text, {silent:true})，
 // 只进 AI 上下文、不直接发 QQ。写不写、写几条，她自己定。
@@ -73,17 +72,26 @@ export function createMemoryConsolidation(opts) {
     if (!statePath) return;
     try {
       fs.mkdirSync(path.dirname(statePath), { recursive: true });
-      fs.writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf8');
+      const tmp = `${statePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const body = JSON.stringify(state, null, 2);
+      fs.writeFileSync(tmp, body, 'utf8');
+      try { fs.renameSync(tmp, statePath); } catch {
+        fs.writeFileSync(statePath, body, 'utf8');
+        try { fs.unlinkSync(tmp); } catch {}
+      }
     } catch (e) {
       log('状态写不进去（忽略）:', e?.message ?? e);
     }
   }
 
   let timer = null;
+  let startupTimer = null;
   let busy = false;
 
   function slotTs(ts) {
-    const [h, m] = String(at).split(':').map(Number);
+    const parts = String(at).split(':');
+    const h = parts[0] !== '' && parts[0] != null ? Number(parts[0]) : NaN;
+    const m = parts[1] !== '' && parts[1] != null ? Number(parts[1]) : NaN;
     const d = new Date(ts);
     return new Date(d.getFullYear(), d.getMonth(), d.getDate(),
       Number.isFinite(h) ? h : 23, Number.isFinite(m) ? m : 40, 0, 0).getTime();
@@ -125,12 +133,15 @@ export function createMemoryConsolidation(opts) {
     timer.unref?.();
     log(`已武装 · 每天 ${at} · 补发窗口 ${Math.round(graceMs / 60000)}min`);
     // 启动 2 分钟后看一眼（当天还没沉淀过就补一次）
-    setTimeout(() => { tick().catch(() => {}); }, 2 * 60 * 1000).unref?.();
+    startupTimer = setTimeout(() => { startupTimer = null; tick().catch(() => {}); }, 2 * 60 * 1000);
+    startupTimer.unref?.();
   }
 
   function stop() {
     if (timer) clearInterval(timer);
+    if (startupTimer) clearTimeout(startupTimer);
     timer = null;
+    startupTimer = null;
   }
 
   return {

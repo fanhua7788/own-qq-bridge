@@ -57,7 +57,7 @@ server.tool(
       return {
         content: [{
           type: 'text',
-          text: `写进日记了 · ${row.day} ${row.time}\n今天第 ${todayCount} 条 · 本子：${path.join(DIARY_DIR, `${row.day}.md`)}\n（这是你自己的本子，不用跟别人汇报）`,
+          text: `写进日记了 · ${row.day} ${row.time}\n今天第 ${todayCount} 条 · 本子：${row.day}.md\n（这是你自己的本子，不用跟别人汇报）`,
         }],
       };
     } catch (error) {

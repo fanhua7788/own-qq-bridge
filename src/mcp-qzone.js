@@ -24,8 +24,10 @@ import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { safeFetchBuffer } from './safe-fetch.js';
+import { SENSITIVE_RE } from './sensitive.js';
 
-// 本文件被复制进 <qq-bridge>/src/：按自身位置解析仓库根，别依赖 DSH 给的 cwd。
+// 本文件位于 <qq-bridge>/src/：按自身位置解析仓库根，不依赖 cwd。
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..');
 
@@ -36,17 +38,13 @@ const CONFIG_CANDIDATES = [
   path.join(REPO_ROOT, 'config.json'),
   process.env.QZONE_CONFIG,
   process.env.QQ_BRIDGE_CONFIG,
-  process.env.HER_BRIDGE_DIR && path.join(process.env.HER_BRIDGE_DIR, 'config.json'),
   path.join(process.cwd(), 'config.json'),
   path.join(process.cwd(), '..', 'config.json'),
-  // local repo config resolved via REPO_ROOT
   path.join(os.homedir(), 'qq-bridge', 'config.json'),
 ].filter(Boolean);
 
-// 允许发图的目录：只认这几个地方，别的路径一律拒绝
-// 默认那三个里，只留真实存在的 —— 过滤不存在的目录，留着只会让发图全失败
-const IMAGE_DIR_CANDIDATES = (process.env.QZONE_IMAGE_DIRS
-  || [path.join(REPO_ROOT, 'data', '相册'), path.join(os.homedir(), 'Pictures')].join(';'))
+// 允许发图的目录：默认仅仓库内的 data/相册，不默认暴露 ~/Pictures（可通过 QZONE_IMAGE_DIRS 显式扩展）
+const IMAGE_DIR_CANDIDATES = (process.env.QZONE_IMAGE_DIRS || path.join(REPO_ROOT, 'data', '相册'))
   .split(';').map((s) => s.trim()).filter(Boolean);
 
 function isDir(d) {
@@ -57,6 +55,7 @@ const MISSING_IMAGE_DIRS = IMAGE_DIR_CANDIDATES.filter((d) => !isDir(d));
 const IMAGE_DIRS = IMAGE_DIR_CANDIDATES.filter(isDir);
 
 const MAX_IMAGES = 9;
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 
 // ── 令牌 ────────────────────────────────────────────────────────────────
 let __token = null;
@@ -88,13 +87,24 @@ function loadSnowlumaToken() {
     __tokenAt = Date.now(); return __token;
   }
 
-  // ③ 兜底：SnowLuma 自己的 config/onebot_<uin>.json
-  for (const d of [path.join(os.homedir(), 'SnowLuma', 'config')]) {
+  // ③ 兜底：从 config.json 的 snowluma.homeDir 或 ~/SnowLuma/config 发现
+  const fallbackDirs = [];
+  for (const f of CONFIG_CANDIDATES) {
+    const c = readJson(f);
+    if (typeof c?.snowluma?.homeDir === 'string' && c.snowluma.homeDir.trim()) {
+      fallbackDirs.push(path.join(c.snowluma.homeDir.trim(), 'config'));
+    }
+  }
+  fallbackDirs.push(path.join(os.homedir(), 'SnowLuma', 'config'));
+  for (const d of fallbackDirs) {
     if (!fs.existsSync(d)) continue;
     for (const name of fs.readdirSync(d)) {
       if (!/^onebot_.*\.json$/.test(name)) continue;
       const c = readJson(path.join(d, name));
-      const v = c?.networks?.httpServer?.accessToken ?? c?.accessToken ?? c?.networks?.accessToken;
+      const v = c?.networks?.httpServers?.[0]?.accessToken
+        ?? c?.networks?.httpServer?.accessToken
+        ?? c?.accessToken
+        ?? c?.networks?.accessToken;
       if (typeof v === 'string' && v.trim()) {
         __token = v.trim(); __tokenAt = Date.now(); return __token;
       }
@@ -111,6 +121,7 @@ async function snowluma(action, payload) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
     body: JSON.stringify(payload ?? {}),
+    signal: AbortSignal.timeout(15000),
   });
   const txt = await res.text();
   let data = null;
@@ -129,21 +140,65 @@ function isEmptyQzoneListError(e) {
   return m.includes('响应结构异常') || m.includes('msglist');
 }
 
-// ── 图片 ────────────────────────────────────────────────────────────────
-function resolveImage(input) {
+// ── 出站敏感信息审计 ────────────────────────────────────────────────────
+function auditQzoneText(rawText) {
+  const s = String(rawText ?? '');
+  const tok = loadSnowlumaToken();
+  if ((tok && tok.length >= 8 && s.includes(tok)) || SENSITIVE_RE.test(s)) {
+    return '内容命中敏感信息审计（疑似本机路径/密钥/令牌），已阻止公开发布到 QQ 空间';
+  }
+  return null;
+}
+
+// ── 图片校验（SSRF 防护 + realpath 防符号链接逃逸 + 文件头魔数嗅探） ─────
+function sniffImageMagic(buf) {
+  if (!buf || buf.length < 12) return false;
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return true; // PNG
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return true;                     // JPEG
+  if (buf.subarray(0, 4).toString('ascii') === 'GIF8') return true;                           // GIF
+  if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return true;
+  return false;
+}
+
+function realInside(baseDir, candidate) {
+  try {
+    const rb = fs.realpathSync(baseDir);
+    const rt = fs.realpathSync(candidate);
+    if (process.platform === 'win32') {
+      const b = rb.toLowerCase();
+      const t = rt.toLowerCase();
+      return t === b || t.startsWith(b + path.sep);
+    }
+    const rel = path.relative(rb, rt);
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  } catch {
+    return false;
+  }
+}
+
+async function resolveImage(input) {
   const s = String(input ?? '').trim();
   if (!s) return { error: '图片路径是空的' };
-  if (/^https?:\/\//i.test(s)) return { file: s };        // 网络图直接交给 OneBot
-  const abs = path.resolve(s);
-  const ok = IMAGE_DIRS.some((d) => {
-    const base = path.resolve(d);
-    return abs === base || abs.startsWith(base + path.sep);
-  });
-  if (!ok) {
-    return { error: `图片不在允许的目录里：${abs}\n允许的目录：${IMAGE_DIRS.join(' , ')}` };
+  if (/^https?:\/\//i.test(s)) {
+    try {
+      const { buffer } = await safeFetchBuffer(s, MAX_IMAGE_BYTES);
+      if (!sniffImageMagic(buffer)) return { error: '远程链接内容不是有效的图片（仅允许 PNG/JPEG/GIF/WebP）' };
+      return { file: `base64://${buffer.toString('base64')}` };
+    } catch (e) {
+      return { error: `远程图片校验失败：${e?.message ?? e}` };
+    }
   }
-  if (!fs.existsSync(abs)) return { error: `图片不存在：${abs}` };
-  return { file: abs };
+  const abs = path.isAbsolute(s) ? path.resolve(s) : path.resolve(REPO_ROOT, s);
+  if (!fs.existsSync(abs)) return { error: '图片不存在' };
+  const ok = IMAGE_DIRS.some((d) => realInside(d, abs));
+  if (!ok) return { error: '图片不在允许的目录范围内' };
+  const st = fs.statSync(abs);
+  if (!st.isFile()) return { error: '目标不是普通文件' };
+  if (st.size > MAX_IMAGE_BYTES) return { error: '图片超过 8MB 限制' };
+  const realAbs = fs.realpathSync(abs);
+  const head = fs.readFileSync(realAbs);
+  if (!sniffImageMagic(head)) return { error: '目标文件不是有效的图片（仅允许 PNG/JPEG/GIF/WebP）' };
+  return { file: realAbs };
 }
 
 // ── 文本处理 ────────────────────────────────────────────────────────────
@@ -194,11 +249,13 @@ server.tool(
   },
   async ({ content, images }) => {
     try {
+      const auditErr = auditQzoneText(content);
+      if (auditErr) return fail(auditErr);
       const blocked = limitGeneric();
       if (blocked) return fail(blocked);
       const files = [];
       for (const img of images ?? []) {
-        const r = resolveImage(img);
+        const r = await resolveImage(img);
         if (r.error) return fail(r.error);
         files.push(r.file);
       }
@@ -266,6 +323,8 @@ server.tool(
   },
   async ({ tid, content, targetUin }) => {
     try {
+      const auditErr = auditQzoneText(content);
+      if (auditErr) return fail(auditErr);
       const blocked = limitComment();
       if (blocked) return fail(blocked);
       const payload = { tid, content };
@@ -376,14 +435,19 @@ server.tool(
 
       let extra = '';
       if (comment) {
-        const cblocked = limitComment();
-        if (cblocked) {
-          extra = `（今天评论次数用完了，只点了赞：${cblocked}）`;
+        const auditErr = auditQzoneText(comment);
+        if (auditErr) {
+          extra = `（评论被拦截：${auditErr}）`;
         } else {
-          const cp = { tid, content: comment };
-          if (uin) cp.target_uin = Number(uin);
-          await snowluma('comment_qzone', cp);
-          extra = `，并评论了「${comment}」`;
+          const cblocked = limitComment();
+          if (cblocked) {
+            extra = `（今天评论次数用完了，只点了赞：${cblocked}）`;
+          } else {
+            const cp = { tid, content: comment };
+            if (uin) cp.target_uin = Number(uin);
+            await snowluma('comment_qzone', cp);
+            extra = `，并评论了「${comment}」`;
+          }
         }
       }
       const t = htmlToText(hit.html ?? hit.content ?? hit.summary ?? '').slice(0, 50);

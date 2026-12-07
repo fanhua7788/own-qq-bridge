@@ -9,7 +9,7 @@
 //   ② 补发窗口内补投、太晚不补（不能凌晨三点突然叫她写记忆）
 //   ③ 投递失败不记已投（下次还会重试）
 //   ④ 提示词里必须写明「一条一句话、写短」——
-//      因为 layeredMemory 是硬截断：一条超长条目在 900 预算下会被**整条丢弃**（实测）
+//      因为 layeredMemory 有字符预算上限：单条超长条目可能无法入选
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';

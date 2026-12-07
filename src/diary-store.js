@@ -19,8 +19,12 @@ export function resolveDiaryDir({ root, dir, envVar = 'QQ_DIARY_DIR' } = {}) {
   const fromEnv = String(process.env[envVar] ?? '').trim();
   if (fromEnv) return path.resolve(fromEnv);
   const fromCfg = String(dir ?? '').trim();
-  const rel = fromCfg && !path.isAbsolute(fromCfg) && !fromCfg.includes('..') ? fromCfg : path.join('data', '日记');
-  return path.resolve(base, rel);
+  if (fromCfg) {
+    const candidate = path.resolve(base, fromCfg);
+    const rel = path.relative(base, candidate);
+    if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) return candidate;
+  }
+  return path.resolve(base, 'data', '日记');
 }
 
 export function createDiaryStore({ dir, maxChars = 2000, maxPerDay = 20 } = {}) {
@@ -30,7 +34,7 @@ export function createDiaryStore({ dir, maxChars = 2000, maxPerDay = 20 } = {}) 
 
   function readAll() {
     let raw = '';
-    try { raw = fs.readFileSync(indexPath(), 'utf8'); } catch { return []; }
+    try { raw = fs.readFileSync(indexPath(), 'utf8').replace(/^\uFEFF/, ''); } catch { return []; }
     const rows = [];
     for (const line of raw.split('\n')) {
       const s = line.trim();

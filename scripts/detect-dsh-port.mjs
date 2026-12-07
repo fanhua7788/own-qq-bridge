@@ -49,7 +49,7 @@ console.log(`✅ 发现 DSH Web: ${baseUrl}`);
 if (wantWrite) {
   let cfg;
   try {
-    cfg = JSON.parse(fs.readFileSync(CONFIG, 'utf8'));
+    cfg = JSON.parse(fs.readFileSync(CONFIG, 'utf8').replace(/^\uFEFF/, ''));
   } catch (error) {
     console.error(`❌ 读取/解析 ${CONFIG} 失败：${error.message}`);
     process.exit(1);
@@ -59,7 +59,13 @@ if (wantWrite) {
     console.log(`config.json 的 dsh.baseUrl 已是 ${baseUrl}，无需改动`);
   } else {
     cfg.dsh = { ...(cfg.dsh ?? {}), baseUrl };
-    fs.writeFileSync(CONFIG, `${JSON.stringify(cfg, null, 2)}\n`, 'utf8');
+    const tmp = `${CONFIG}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const body = `${JSON.stringify(cfg, null, 2)}\n`;
+    fs.writeFileSync(tmp, body, 'utf8');
+    try { fs.renameSync(tmp, CONFIG); } catch {
+      fs.writeFileSync(CONFIG, body, 'utf8');
+      try { fs.unlinkSync(tmp); } catch {}
+    }
     console.log(`✅ 已更新 ${CONFIG}: dsh.baseUrl ${old} -> ${baseUrl}`);
   }
 }

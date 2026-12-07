@@ -53,8 +53,9 @@ export function describeAge(ms, now = Date.now()) {
 
 function isRecord(value) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  if (Object.prototype.toString.call(value) !== '[object Object]') return false;
   const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
+  return prototype === null || Object.getPrototypeOf(prototype) === null;
 }
 
 function isEmpty(value) {
@@ -103,7 +104,9 @@ export function compactModelMessage(message, opts = {}) {
   // 时间视图：有效的 epoch 换成 at/ago；缺失或 0（历史兼容/未知）保持原样。
   const stamp = Number(result.time);
   if (Number.isFinite(stamp) && stamp > 0) {
-    const now = Number.isFinite(Number(opts.now)) ? Number(opts.now) : Date.now();
+    const rawNow = opts.now;
+    const nowNum = (rawNow === null || rawNow === undefined || rawNow === '' || typeof rawNow === 'boolean') ? NaN : Number(rawNow);
+    const now = Number.isFinite(nowNum) ? nowNum : Date.now();
     delete result.time;
     result.at = localStamp(stamp, now);
     result.ago = ageText(stamp, now);
@@ -119,7 +122,9 @@ export function compactModelData(data, opts = {}) {
   if (Array.isArray(data)) return data.map((item) => compactModelData(item, opts));
   if (!isRecord(data)) return data;
   // 一次序列化只取一次 now：同一批消息的 ago 必须彼此可比（否则跨分钟边界会自相矛盾）。
-  const now = Number.isFinite(Number(opts.now)) ? Number(opts.now) : Date.now();
+  const rawNow = opts.now;
+  const nowNum = (rawNow === null || rawNow === undefined || rawNow === '' || typeof rawNow === 'boolean') ? NaN : Number(rawNow);
+  const now = Number.isFinite(nowNum) ? nowNum : Date.now();
   const inner = { now };
   return Object.fromEntries(Object.entries(data).map(([key, value]) => [
     key,

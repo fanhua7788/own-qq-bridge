@@ -132,8 +132,10 @@ const PERMISSIONS = Object.freeze({
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
 function isPlainObject(v) {
-  return v !== null && typeof v === 'object' && !Array.isArray(v)
-    && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
+  if (Object.prototype.toString.call(v) !== '[object Object]') return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === null || Object.getPrototypeOf(proto) === null;
 }
 
 /**
@@ -437,7 +439,14 @@ export class SessionRouter {
     // introduce a privileged default — `defaults` is validated above and
     // `closed-agent` is refused there.
     const dm = normalizeMode(defaultMode);
-    if (dm !== 'closed-agent') this.#state.defaults.mode = LEGACY_TO_CANONICAL[dm];
+    if (dm !== 'closed-agent') {
+      const nextMode = LEGACY_TO_CANONICAL[dm];
+      this.#state.defaults.mode = nextMode;
+      const allowed = this.#modePresets[nextMode];
+      if (Array.isArray(allowed) && allowed.length && !allowed.includes(this.#state.defaults.preset)) {
+        this.#state.defaults.preset = allowed[0];
+      }
+    }
     this.#defaultMode = this.#state.defaults.mode;
   }
 

@@ -306,8 +306,18 @@ export function buildOwnLifeText(opts = {}) {
   if (!ledger || typeof ledger.weights !== 'function') return '';
 
   const midnight = kind === 'midnight';
-  const rows = ledger.weights(now);
-  const picked = typeof ledger.pick === 'function' ? ledger.pick(now, rng) : rows[0];
+  const allRows = ledger.weights(now);
+  const rows = midnight ? allRows.filter((a) => a.id !== 'sticker') : allRows;
+  let picked = typeof ledger.pick === 'function' ? ledger.pick(now, rng) : rows[0];
+  if (midnight && picked?.id === 'sticker' && rows.length) {
+    const totalW = rows.reduce((s, r) => s + r.weight, 0);
+    let r = Number(rng()) * totalW;
+    picked = rows[rows.length - 1];
+    for (const item of rows) {
+      r -= item.weight;
+      if (r <= 0) { picked = item; break; }
+    }
+  }
   const lo = Math.max(0, Math.min(delayMax - 1, Math.round(delayMin)));
   const hi = Math.max(lo + 1, Math.round(delayMax));
   const delay = lo + Math.floor(Number(rng()) * (hi - lo + 1));

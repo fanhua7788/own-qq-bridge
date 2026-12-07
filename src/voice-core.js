@@ -132,16 +132,36 @@ export function safeJoinLibrary(voiceDir, relPath) {
   const rel = String(relPath ?? '').replace(/\\/g, '/').replace(/^\/+/, '');
   if (!rel || rel.includes('\0')) return null;
   const abs = path.resolve(root, rel);
-  const within = abs === root || abs.startsWith(root + path.sep);
-  if (!within) return null;
-  // 符号链接可能指向库外：用 realpath 再校验一次（文件不存在时按父目录判）
+  const isSub = (base, target) => {
+    if (process.platform === 'win32') {
+      const b = base.toLowerCase();
+      const t = target.toLowerCase();
+      return t === b || t.startsWith(b + path.sep);
+    }
+    return target === base || target.startsWith(base + path.sep);
+  };
+  if (!isSub(root, abs)) return null;
+  // 符号链接可能指向库外：存在时校验自身 realpath；不存在时沿最近已存在祖先校验 realpath。
+  let realRoot;
+  try { realRoot = fs.realpathSync(root); } catch { realRoot = root; }
   try {
     const real = fs.realpathSync(abs);
-    const realRoot = fs.realpathSync(root);
-    if (real !== realRoot && !real.startsWith(realRoot + path.sep)) return null;
+    if (!isSub(realRoot, real)) return null;
     return real;
   } catch {
-    return abs;
+    let cur = path.dirname(abs);
+    while (cur && isSub(root, cur)) {
+      try {
+        const realParent = fs.realpathSync(cur);
+        if (!isSub(realRoot, realParent)) return null;
+        return abs;
+      } catch {
+        const next = path.dirname(cur);
+        if (next === cur) break;
+        cur = next;
+      }
+    }
+    return null;
   }
 }
 
@@ -438,6 +458,7 @@ export async function processAudioVolume(file, {
   let res = await run();
   // 原扩展名可能没有可用编码器（如 .amr/.silk 只读）→ 退回 wav 再试一次
   if ((res.error || res.code !== 0 || !fs.existsSync(outPath)) && ext && ext.toLowerCase() !== '.wav') {
+    try { if (fs.existsSync(outPath)) fs.unlinkSync(outPath); } catch {}
     const wavPath = outPath.replace(/\.[^.]+$/, '.wav');
     const wavArgs = ['-hide_banner', '-loglevel', 'error', '-y', '-i', file, '-af', filters.join(','), '-ac', '1', wavPath];
     res = await new Promise((resolve) => {

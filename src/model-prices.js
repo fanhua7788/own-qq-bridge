@@ -140,7 +140,9 @@ export function resolvePriceTable(override) {
       const off = { ...(base?.off ?? DEFAULT_PRICE_TABLE.models[DEFAULT_PRICE_TABLE.fallbackModel].off), ...given };
       // 只有用户/内置条目**自己**没写 cacheWrite 时才跟随 cacheMiss；
       // 否则会从兜底模型继承一个不相干的 cacheWrite 价（静默算错钱）。
-      if (!Number.isFinite(Number(given.cacheWrite))) off.cacheWrite = off.cacheMiss;
+      const cwRaw = given.cacheWrite;
+      const cwValid = cwRaw !== null && cwRaw !== undefined && cwRaw !== '' && typeof cwRaw !== 'boolean' && Number.isFinite(Number(cwRaw));
+      if (!cwValid) off.cacheWrite = off.cacheMiss;
       merged.models[name] = { label: entry.label ?? base?.label ?? name, off };
     }
   }
@@ -167,13 +169,26 @@ export function beijingParts(atMs) {
   };
 }
 
+const holidaySetCache = new WeakMap();
+function holidaySetOf(holidays) {
+  if (holidays && typeof holidays.has === 'function') return holidays;
+  if (!holidays || typeof holidays !== 'object') return new Set();
+  let cached = holidaySetCache.get(holidays);
+  if (!cached) {
+    cached = new Set(holidays);
+    holidaySetCache.set(holidays, cached);
+  }
+  return cached;
+}
+
 /** 判断某一时刻是否落在高峰时段。 */
 export function isPeakAt(atMs, table = DEFAULT_PRICE_TABLE) {
+  if (atMs === null || atMs === undefined || atMs === '' || typeof atMs === 'boolean') return false;
   const ms = Number(atMs);
   if (!Number.isFinite(ms)) return false;
   const { weekday, hour, date } = beijingParts(ms);
   if (!table.peakWeekdays.includes(weekday)) return false;
-  const holidays = table.holidays instanceof Set ? table.holidays : new Set(table.holidays ?? []);
+  const holidays = holidaySetOf(table.holidays);
   if (holidays.has(date)) return false;
   return (table.peakWindows ?? []).some(([start, end]) => Number.isFinite(start) && Number.isFinite(end) && hour >= start && hour < end);
 }

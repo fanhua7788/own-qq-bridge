@@ -63,7 +63,7 @@ export async function getMemeLibrary(opts = {}) {
     try {
       const st = fs.statSync(cacheFile);
       if (Date.now() - st.mtimeMs < CACHE_TTL_MS) {
-        cachedRaw = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+        cachedRaw = JSON.parse(fs.readFileSync(cacheFile, 'utf8').replace(/^\uFEFF/, ''));
       }
     } catch { /* 没缓存或读坏了就重新拉 */ }
   }
@@ -77,7 +77,13 @@ export async function getMemeLibrary(opts = {}) {
     if (cacheFile) {
       try {
         fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
-        fs.writeFileSync(cacheFile, JSON.stringify(raw), 'utf8');
+        const tmp = `${cacheFile}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const body = JSON.stringify(raw);
+        fs.writeFileSync(tmp, body, 'utf8');
+        try { fs.renameSync(tmp, cacheFile); } catch {
+          fs.writeFileSync(cacheFile, body, 'utf8');
+          try { fs.unlinkSync(tmp); } catch {}
+        }
       } catch (error) { log(`表情库缓存写入失败: ${error?.message ?? error}`); }
     }
     return { ok: true, items, cached: false };
@@ -85,7 +91,7 @@ export async function getMemeLibrary(opts = {}) {
     // 网络挂了但有旧缓存：宁可给旧数据
     if (cacheFile) {
       try {
-        const raw = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+        const raw = JSON.parse(fs.readFileSync(cacheFile, 'utf8').replace(/^\uFEFF/, ''));
         const items = normalizeLibrary(raw);
         if (items.length) return { ok: true, items, cached: true };
       } catch { /* ignore */ }
@@ -142,9 +148,14 @@ export async function searchMemes(opts = {}) {
     .map((x) => ({ x, s: scoreEntry(x, terms) }))
     .filter((r) => (terms.length ? r.s > 0 : true));
   if (!scored.length && terms.length) scored = pool.map((x) => ({ x, score: 0, s: 0 }));
+  if (opts.random) {
+    for (let i = scored.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [scored[i], scored[j]] = [scored[j], scored[i]];
+    }
+  }
   scored.sort((a, b) => b.s - a.s);
-  let picked = scored.slice(0, limit).map((r) => r.x);
-  if (opts.random) picked = picked.sort(() => Math.random() - 0.5);
+  const picked = scored.slice(0, limit).map((r) => r.x);
   return { ok: true, items: picked, total: scored.length };
 }
 

@@ -108,7 +108,9 @@ function nodeTime(node) {
   if (!node || typeof node !== 'object') return null;
   const data = node.data && typeof node.data === 'object' ? node.data : {};
   const t = node.time ?? data.time;
-  return t != null ? Number(t) : null;
+  if (t === null || t === undefined || t === '' || typeof t === 'boolean') return null;
+  const n = Number(t);
+  return Number.isFinite(n) ? n : null;
 }
 
 function nodeMessageId(node) {

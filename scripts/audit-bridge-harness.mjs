@@ -8,6 +8,16 @@ import crypto from 'node:crypto';
 import vm from 'node:vm';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import yaml from 'js-yaml';
+import * as roleCard from '../src/role-card.js';
+import * as snowlumaConn from '../src/snowluma-conn.js';
+import * as ownLife from '../src/own-life.js';
+import * as ownLifeActivities from '../src/own-life-activities.js';
+import * as stickerNudge from '../src/sticker-nudge.js';
+import * as diaryStore from '../src/diary-store.js';
+import * as lifeStore from '../src/life-store.js';
+import * as dailyRoutine from '../src/daily-routine.js';
+import * as weeklySchedule from '../src/weekly-schedule.js';
 import * as markdown from '../src/md-to-plain.js';
 import * as sensitive from '../src/sensitive.js';
 import * as wait from '../src/v2-wait.js';
@@ -186,7 +196,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
   bot.onPrivateMessage(async (event) => {`);
   const timers = new Set();
   const context = vm.createContext({
-    fs, os, path, http, crypto, fileURLToPath, URL, Buffer, AbortSignal, console: { log() {}, error() {} },
+    fs, os, path, http, crypto, fileURLToPath, URL, Buffer, AbortSignal, yaml, console: { log() {}, error() {} },
     fetch: fakeFetch,
     // 锁文件探测用（bridge.js 顶层的 consolePortInUse）；
     // 固定桩掉：测试不应该真去 netstat 宿主机。
@@ -208,7 +218,8 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     createMemoryConsolidation,
     ...markdown, ...sensitive, ...wait, ...safeFetch, ...forward, ...slang, ...sticker,
     ...modelPrices, ...tokenLedger, ...voiceLib, ...stateAcl, ...presetPrompt,
-    ...qqFaceNames, ...faceZip,
+    ...qqFaceNames, ...faceZip, ...roleCard, ...snowlumaConn, ...ownLife, ...ownLifeActivities,
+    ...stickerNudge, ...diaryStore, ...lifeStore, ...dailyRoutine, ...weeklySchedule,
     // 桥接的出图出口会调归一化（体积/动图抽帧）：VM 里必须能拿到这几个函数。
     normalizeImageForModel: mediaNormalize.normalizeImageForModel,
     sniffImage: mediaNormalize.sniffImage,
@@ -242,7 +253,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
   vm.runInContext(`Object.assign(globalThis, (() => { ${modelViewSource}\nreturn { compactModelMessage, compactModelData, serializeModelData, describeAge }; })());`, context);
   vm.runInContext(source + '\nglobalThis.auditReady = main();', context);
   const bridge = await context.auditReady;
-  bridge.setPresets(['standard', 'qq-chat', 'qq-chat-v2']);
+  bridge.setPresets(['standard', 'qq-chat', 'qq-chat-v2', 'qq-chat-v2-guest']);
   bridge.setReady(true);
   return { ...bridge, calls, temp, async close() {
     for (const timer of timers) clearTimeout(timer);

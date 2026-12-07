@@ -142,14 +142,20 @@ export function createTokenLedger({
     return sessionKeys.get(sessionId);
   }
 
+  const toFiniteNum = (v) => {
+    if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  };
+
   // ── 载入 ────────────────────────────────────────────────────────────────
   function applyRecord(record, { fromDisk }) {
     if (!record || typeof record !== 'object') return false;
     const sid = record.sid;
     if (typeof sid !== 'string' || !sid) return false;
     if (record.key) sessionKeys.set(sid, record.key);
-    const seq = Number.isFinite(Number(record.seq)) ? Number(record.seq) : -1;
-    const t = Number.isFinite(Number(record.t)) ? Number(record.t) : 0;
+    const seq = toFiniteNum(record.seq) ?? -1;
+    const t = toFiniteNum(record.t) ?? 0;
     const buckets = normalizeUsage(record.b);
 
     // 被淘汰的逐轮采样：只保留累计桶与花费，不保留回合归属。
@@ -167,7 +173,7 @@ export function createTokenLedger({
         },
         estimated: record.estimated === true,
         dropped: Number(record.dropped) || 0,
-        maxSeq: Number.isFinite(Number(record.maxSeq)) ? Number(record.maxSeq) : -1
+        maxSeq: toFiniteNum(record.maxSeq) ?? -1
       });
       if (t > (sessionSeen.get(sid) ?? 0)) sessionSeen.set(sid, t);
       return true;
@@ -223,6 +229,8 @@ export function createTokenLedger({
   function load() {
     baselines.clear();
     samples.clear();
+    evicted.clear();
+    evictedDirty = false;
     retryAxis.clear();
     sessionKeys.clear();
     sessionSeen.clear();
@@ -230,7 +238,7 @@ export function createTokenLedger({
     droppedLines = 0;
     let raw;
     try {
-      raw = fs.readFileSync(file, 'utf8');
+      raw = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
     } catch {
       return; // 首次运行：文件还不存在
     }
@@ -292,16 +300,28 @@ export function createTokenLedger({
         estimated: e.estimated, dropped: e.dropped, maxSeq: Number(e.maxSeq) >= 0 ? Number(e.maxSeq) : -1
       });
     }
+    let tmp = '';
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      const tmp = `${file}.${process.pid}.${Math.random().toString(16).slice(2, 10)}.tmp`;
-      fs.writeFileSync(tmp, out.map((r) => `${JSON.stringify(r)}\n`).join(''), { encoding: 'utf8', mode: 0o600 });
-      fs.renameSync(tmp, file);
+      tmp = `${file}.${process.pid}.${Math.random().toString(16).slice(2, 10)}.tmp`;
+      const payload = out.map((r) => `${JSON.stringify(r)}\n`).join('');
+      fs.writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600 });
+      try {
+        fs.renameSync(tmp, file);
+      } catch (err) {
+        if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
+          fs.writeFileSync(file, payload, { encoding: 'utf8', mode: 0o600 });
+          try { fs.unlinkSync(tmp); } catch {}
+        } else {
+          throw err;
+        }
+      }
       journalLines = out.length;
       evictedDirty = false;
       lastCompactedAt = now();
       return true;
     } catch (error) {
+      if (tmp) { try { fs.unlinkSync(tmp); } catch {} }
       log('token 账本：压缩失败', error?.message ?? error);
       return false;
     }
@@ -394,9 +414,8 @@ export function createTokenLedger({
     if (typeof sessionId !== 'string' || !sessionId || !event || typeof event !== 'object') return false;
     // 时间优先取事件自带的 `time`（Unix 毫秒，由 DSH 写入），它决定峰谷档位；
     // 取不到才回落到「收到时间」，避免机器时钟/重放顺序影响计价。
-    const t = Number.isFinite(Number(at)) ? Number(at)
-      : (Number.isFinite(Number(event.time)) ? Number(event.time) : now());
-    const seq = Number.isFinite(Number(event.seq)) ? Number(event.seq) : -1;
+    const t = toFiniteNum(at) ?? toFiniteNum(event.time) ?? now();
+    const seq = toFiniteNum(event.seq) ?? -1;
     const eventModel = model ?? event.data?.model ?? event.data?.usage?.model;
     const eventProvider = provider ?? event.data?.provider;
 
@@ -454,8 +473,8 @@ export function createTokenLedger({
     const values = projection.values ?? projection;
     const tokenUsage = values?.tokenUsage;
     if (!tokenUsage) return false;
-    const seq = Number.isFinite(Number(projection.asOfSeq)) ? Number(projection.asOfSeq) : -1;
-    const t = Number.isFinite(Number(at)) ? Number(at) : now();
+    const seq = toFiniteNum(projection.asOfSeq) ?? -1;
+    const t = toFiniteNum(at) ?? now();
     const buckets = normalizeUsage(tokenUsage);
     const prev = baselines.get(sessionId);
     if (prev && prev.seq > seq) return false;
@@ -699,7 +718,7 @@ export function createTokenLedger({
         peakMultiplier: priceTable.peakMultiplier,
         peakWindows: priceTable.peakWindows,
         peakWeekdays: priceTable.peakWeekdays,
-        holidayCount: (priceTable.holidays ?? []).length,
+        holidayCount: typeof priceTable.holidays?.size === 'number' ? priceTable.holidays.size : (priceTable.holidays ?? []).length,
         models: Object.fromEntries(Object.entries(priceTable.models).map(([name, m]) => [name, { label: m.label, off: m.off }]))
       },
       totals: {
@@ -749,7 +768,7 @@ export function createTokenLedger({
    * 桶宽阶梯与选择规则在模块级（`BUCKET_LADDER_MS` / `pickBucketMs`），离线 fixture 复用同一份。
    */
   function series({ hours = 24, maxBuckets = 48, at } = {}) {
-    const endAt = Number.isFinite(Number(at)) ? Number(at) : now();
+    const endAt = toFiniteNum(at) ?? now();
     const windowHours = Math.min(24 * 90, Math.max(1, Number(hours) || 24));
     const windowMs = windowHours * 60 * 60 * 1000;
     const bucketMs = pickBucketMs(windowMs, Math.max(6, Math.min(120, Number(maxBuckets) || 48)));
