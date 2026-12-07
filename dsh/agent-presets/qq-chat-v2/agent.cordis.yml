@@ -173,25 +173,24 @@
 
 # ── 上下文管理（保留，避免长聊爆上下文） ────────────────────────────────────
 #
-# ⚠️ 2026-11-06 把 compaction-basic 从「全默认」改成显式配置。
+# ⚠️ 2026-11-09 把 thresholdRatio / retainRatio 回退到默认（0.8 / 0.16）。
 #
-# 为什么：默认 thresholdRatio=0.8、headroom=65536，按窗口 W=1,048,576 算，
-#   触发点 = floor(min(W×0.8, W−O−headroom)) ≈ 838,860 token。
-#   而实测她的会话在 **约 51 万** 就开始被 provider 判 400（INVALID_REQUEST），
-#   上下文一路涨到那里之前，压缩**从来没来得及触发**——
-#   于是只能靠人工清空上下文，而每次清空都会丢记忆（这才是真正的代价）。
+# 11-06（8f9573b）曾改成 0.42 / 0.25，用来躲避「约 51 万 token 就报 400」。
+# 但那个 400 的真因是历史里混进结构坏消息、**与上下文大小无关**（出错时 pressure 仅
+# 294,087，同日 726,784 的输入正常跑过；按最后一个正常回合 fork 后立刻恢复），
+# 11-07（cafcd0e + src/session-repair.js）已修好，这两个值却忘了跟着回退。
 #
-# 改成按「实际会出问题的位置」提前压缩：
-#   thresholdRatio 0.8 → 0.42  ⇒ 触发点 ≈ 44 万（离 51 万的故障点留了缓冲）
-#   retainRatio    0.16 → 0.25 ⇒ 压缩后保留最近约 26 万（约 60~70 轮，够她记得刚聊了什么）
-#   maxTokens 显式 32768      ⇒ 摘要输出上限，避免摘要本身吃掉太多预算
-#
-# 这是**保守值**：如果以后实测发现 44 万仍然会 400，就继续下调 thresholdRatio。
-# 反过来如果确认 51 万只是偶发，可以回调。
+# 过期补丁的代价：触发点从 W−O−headroom=727,040 降到 440,401。11-09 上下文涨破该线后，
+# compaction-basic 每步都触发，但 retainRatio=0.25 的保留尾部叠加「4 字符/token」估算
+# （中文与图片低估 2~3 倍），每次只圈得到 1.3k~8k 的小段，摘要中位达原文 94%
+# （29/64 次负压缩）⇒ 压不到阈值以下 ⇒ 每步重试，反复重写历史前部的 <compacted-summary>，
+# 打穿 DeepSeek 前缀缓存，造成高频缓存失效与显著开销暴增。
+# 默认值下实测长会话仅低频触发压缩、单次压缩率高，不会抖动。
 #
 # 注意：agent.cordis.yml 是源，改完必须跑
 #   node scripts/build-agent-preset-patches.mjs
-# 再跑 setup-dsh.mjs 同步到 ~/.dsh/plugins/，否则 DSH 读的还是旧 patch。
+# ~/.dsh/plugins/qq-agent-presets 是指向本仓库 plugins/ 的目录链接，产物生成即同步；
+# 然后重启 DSH 才生效。
 
 - id: compaction
   name: cordis:group
@@ -203,10 +202,8 @@
     - id: compaction-basic
       name: '@deepseek-ai/dsh-compaction-basic'
       config:
-        # 窗口占比触发阈值：1,048,576 × 0.42 ≈ 440,402 token 时开始压缩
-        thresholdRatio: 0.42
-        # 压缩后原样保留的最近对话占 (W − O) 的比例 → 约 26 万 token
-        retainRatio: 0.25
+        # thresholdRatio / retainRatio 一律留默认。别显式调低 thresholdRatio：
+        # 低触发点 + 大保留尾部会让压缩退化成每步重写头部摘要的抖动，打穿前缀缓存。
         # 摘要输出上限（含推理 token），避免摘要本身过大
         maxTokens: 32768
         # 允许自动压缩 + 溢出恢复
